@@ -1,0 +1,472 @@
+//! CoreUI texture descriptions link to separate Metal mipmap renditions.
+use super::{Catalog, IMAGE, Source, Traits, set_length, words};
+use crate::assets;
+use anyhow::{Context, Result, bail, ensure};
+use image::RgbaImage;
+use serde_json::Value;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+
+impl Catalog {
+    pub fn texture(
+        &mut self,
+        name: &str,
+        variants: &[(Traits, Vec<PathBuf>, Option<&str>)],
+        properties: &Value,
+        profile: Option<crate::device::Profile>,
+    ) -> Result<()> {
+        ensure!(
+            !self.assets.contains_key(name),
+            "Duplicate texture name {name}"
+        );
+        // ASTC starts at Apple GPU family 2. Family 1 needs RGBA8.
+        let selected = match profile.map(|p| p.graphics) {
+            Some(0) => bail!("Metal textures require a Metal-capable device"),
+            Some(gpu) => Some(gpu),
+            None => None,
+        };
+        let interpretation = match properties.get("interpretation").and_then(Value::as_str) {
+            None | Some("colors") => 2,
+            Some("non-premultiplied-colors") => 1,
+            Some("data") => 0,
+            Some(other) => bail!("Unsupported texture interpretation {other}"),
+        };
+        let flip = match properties.get("origin").and_then(Value::as_str) {
+            None | Some("bottom-left") => false,
+            Some("top-left") => true,
+            Some(other) => bail!("Unsupported texture origin {other}"),
+        };
+        let read = |folder: &Path, file: &str| -> Result<RgbaImage> {
+            let raw = assets::read(folder, file)?;
+            let mut image = assets::texture_image(&raw, interpretation != 0)
+                .with_context(|| file.to_owned())?;
+            if flip {
+                image::imageops::flip_vertical_in_place(&mut image);
+            }
+            if interpretation == 2 {
+                for p in image.pixels_mut() {
+                    let a = u16::from(p[3]);
+                    for c in &mut p.0[..3] {
+                        *c = ((u16::from(*c) * a + 127) / 255) as u8;
+                    }
+                }
+            }
+            Ok(image)
+        };
+        let id = self.register(name, 0).1;
+        for (i, (slot, folders, requested)) in variants.iter().enumerate() {
+            // Slots are sorted by idiom, memory, then minimum graphics class.
+            // Stop the fallback track before the next explicit GPU variant.
+            let explicit = match *requested {
+                None => None,
+                Some(name) => Some(match name {
+                    "r-8-unorm" => 10,
+                    "rg-8-unorm" => 30,
+                    "rgba-8-unorm" => 70,
+                    "rgba-8-unorm-sRGB" => 71,
+                    "r-16-float" => 25,
+                    "rg-16-float" => 65,
+                    "rgba-16-float" => 115,
+                    "rbg-10-extended-range-sRGB" | "rgb-10-extended-range-sRGB" => 555,
+                    "astc-4x4" => 204,
+                    "astc-4x4-sRGB" => 186,
+                    "astc-8x8" => 212,
+                    "astc-8x8-sRGB" => 194,
+                    other => bail!("Unsupported texture pixel-format {other}"),
+                }),
+            };
+            let format_for = |gpu| {
+                explicit.unwrap_or(match (gpu >= 2, interpretation == 0) {
+                    (false, true) => 70,
+                    (false, false) => 71,
+                    (true, true) => 204,
+                    (true, false) => 186,
+                })
+            };
+            let first = slot.graphics;
+            let last = variants
+                .get(i + 1)
+                .filter(|(next, ..)| next.device == slot.device && next.memory == slot.memory)
+                .map_or(first.max(2), |(next, ..)| {
+                    first.max(2).min(next.graphics - 1)
+                });
+            let tracks = if let Some(gpu) = selected {
+                let key = first.max(gpu.min(2));
+                key..=key
+            } else {
+                first..=last
+            };
+            if matches!(explicit, Some(186 | 194 | 204 | 212)) {
+                ensure!(
+                    selected != Some(1),
+                    "ASTC requires Apple GPU family 2 or later"
+                );
+            }
+            let mut images = Vec::new();
+            let mut levels = Vec::new();
+            let mut ends = Vec::new();
+            for folder in folders {
+                let doc = assets::contents(folder)?;
+                let mut files = BTreeMap::new();
+                for level in doc["levels"].as_array().context("Missing mipmap levels")? {
+                    let key = level["mipmap-level"]
+                        .as_str()
+                        .context("Missing mipmap-level")?;
+                    let n = if key == "base" {
+                        0
+                    } else {
+                        let v = key
+                            .strip_prefix("mipmap-level-")
+                            .context("Invalid mipmap-level")?
+                            .parse::<u16>()?;
+                        ensure!((1..=16).contains(&v), "Invalid mipmap-level {key}");
+                        v
+                    };
+                    ensure!(
+                        matches!(level["idiom"].as_str(), None | Some("universal"))
+                            && matches!(
+                                level["display-gamut"].as_str(),
+                                None | Some("sRGB" | "srgb")
+                            ),
+                        "Unsupported mipmap variant"
+                    );
+                    let file = level["filename"]
+                        .as_str()
+                        .context("Missing mipmap filename")?;
+                    ensure!(
+                        files.insert(n, file.to_owned()).is_none(),
+                        "Duplicate mipmap level {key}"
+                    );
+                }
+                let base = files.get(&0).context("Missing base mipmap")?;
+                let image = read(folder, base)?;
+                let (w, h) = image.dimensions();
+                let max = w.max(h).ilog2() as u16;
+                let last = *files.last_key_value().unwrap().0;
+                let end = match doc["properties"]["level-mode"].as_str() {
+                    None | Some("all") => max,
+                    Some("fixed") => last,
+                    Some("none") => 0,
+                    Some(other) => bail!("Unknown mipmap level-mode {other}"),
+                };
+                ensure!(
+                    last <= end && end <= max,
+                    "Mipmap levels exceed the base size or level-mode"
+                );
+                ensure!(folders.len() == 1 || w == h, "Cube faces must be square");
+                images.push(image);
+                levels.push(files);
+                ends.push(end);
+            }
+            let (w, h) = images[0].dimensions();
+            let end = ends[0];
+            ensure!(
+                images.iter().all(|i| i.dimensions() == (w, h)) && ends.iter().all(|&e| e == end),
+                "Cube faces must have the same size and level count"
+            );
+            let opaque = images.iter().all(|i| i.pixels().all(|p| p[3] == 255));
+            let texture_type = if folders.len() == 6 { 5 } else { 1 };
+
+            let source = Source {
+                file: name,
+                width: w,
+                height: h,
+                orientation: 1,
+            };
+            for graphics in tracks.clone() {
+                let format = format_for(graphics);
+                let mut csi = source.header(0, 0, b"BGRA", 1, 1007, None);
+                words(&mut csi, &[1014, 12, 0, interpretation, u32::from(opaque)]);
+                set_length(&mut csi, 168, 184)?;
+                let start = csi.len();
+                csi.extend(b"RTXT");
+                words(
+                    &mut csi,
+                    &[0, format, 1, 1, texture_type | (u32::from(end + 1) << 16)],
+                );
+                for index in 0..=end {
+                    let pairs = [
+                        (1u16, 41),
+                        (2, IMAGE),
+                        (9, index),
+                        (12, 1),
+                        (15, slot.device),
+                        (17, id),
+                        (22, slot.memory),
+                        (23, graphics),
+                    ];
+                    let len = pairs.iter().filter(|p| p.1 != 0).count() as u32;
+                    words(&mut csi, &[4 * (len + 1), 0]);
+                    for (attr, value) in pairs {
+                        if value != 0 {
+                            csi.extend(attr.to_le_bytes());
+                            csi.extend(value.to_le_bytes());
+                        }
+                    }
+                    words(&mut csi, &[0]);
+                }
+                set_length(&mut csi, 180, start)?;
+                self.add(
+                    name,
+                    Traits {
+                        graphics,
+                        scale: 1,
+                        ..*slot
+                    },
+                    0,
+                    csi,
+                );
+            }
+            for index in 0..=end {
+                let (width, height) = ((w >> index).max(1), (h >> index).max(1));
+                if index > 0 {
+                    for ((image, files), folder) in images.iter_mut().zip(&levels).zip(folders) {
+                        *image = if let Some(file) = files.get(&index) {
+                            read(folder, file)?
+                        } else {
+                            image::imageops::resize(
+                                &*image,
+                                width,
+                                height,
+                                image::imageops::FilterType::Triangle,
+                            )
+                        };
+                        ensure!(
+                            image.dimensions() == (width, height),
+                            "Expected mipmap level {index} to be {width}x{height}"
+                        );
+                    }
+                }
+                let source = Source {
+                    file: levels[0].get(&index).unwrap_or(&levels[0][&0]),
+                    width,
+                    height,
+                    orientation: 1,
+                };
+                let traits = Traits {
+                    scale: 1,
+                    icon: index,
+                    ..*slot
+                };
+                let mut cached = None;
+                for graphics in tracks.clone() {
+                    let format = format_for(graphics);
+                    let data = if graphics == *tracks.end() {
+                        if let Some((_, data)) = cached.take_if(|(f, _)| *f == format) {
+                            data
+                        } else {
+                            self.level(&source, &images, format)?
+                        }
+                    } else {
+                        if cached.as_ref().is_none_or(|(f, _)| *f != format) {
+                            cached = Some((format, self.level(&source, &images, format)?));
+                        }
+                        cached.as_ref().unwrap().1.clone()
+                    };
+                    self.add(name, Traits { graphics, ..traits }, IMAGE, data);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn level(&mut self, source: &Source, images: &[RgbaImage], format: u32) -> Result<Vec<u8>> {
+        let mut out = source.header(0, 100, b"BGRA", 0, 1008, None);
+        // CSI stores N+1 offsets relative to the end of the resource list.
+        let count = images.len();
+        out[172..176].copy_from_slice(&(count as u32).to_le_bytes());
+        out.splice(184..184, std::iter::repeat_n(0, 4 * (count - 1)));
+        let metadata = 176 + 4 * (count + 1);
+        let stride = match format {
+            10 => source.width,
+            25 | 30 => source.width * 2,
+            115 => source.width * 8,
+            186 | 204 => source.width.div_ceil(4) * 16,
+            194 | 212 => source.width.div_ceil(8) * 16,
+            _ => source.width * 4,
+        };
+        words(&mut out, &[1007, 4, stride]);
+        set_length(&mut out, 168, metadata)?;
+        let payload = out.len();
+        let mut blocks = Vec::new();
+        for (i, image) in images.iter().enumerate() {
+            blocks.clear();
+            match format {
+                186 | 204 | 194 | 212 => {
+                    let footprint = if matches!(format, 194 | 212) {
+                        Footprint::Smallest
+                    } else {
+                        Footprint::Best
+                    };
+                    astc(
+                        &mut blocks,
+                        image,
+                        source.width,
+                        source.height,
+                        footprint,
+                        false,
+                    );
+                }
+                10 | 30 => {
+                    for p in image.pixels() {
+                        blocks.extend_from_slice(&p.0[..if format == 10 { 1 } else { 2 }]);
+                    }
+                }
+                25 | 65 | 115 => {
+                    let channels = if format == 25 {
+                        1
+                    } else if format == 65 {
+                        2
+                    } else {
+                        4
+                    };
+                    for p in image.pixels() {
+                        for &v in &p.0[..channels] {
+                            blocks.extend(half::f16::from_f32(f32::from(v) / 255.).to_le_bytes());
+                        }
+                    }
+                }
+                555 => {
+                    for p in image.pixels() {
+                        // Metal BGR10_XR_sRGB maps [0,1] to codes [384,894].
+                        let xr = |v: u8| 384 + 2 * u32::from(v);
+                        blocks
+                            .extend((xr(p[2]) | (xr(p[1]) << 10) | (xr(p[0]) << 20)).to_le_bytes());
+                    }
+                }
+                70 | 71 => {}
+                _ => bail!("Invalid Metal pixel format {format}"),
+            }
+            let data: &[u8] = if matches!(format, 70 | 71) {
+                image
+            } else {
+                &blocks
+            };
+            let start = out.len();
+            out.extend(b"MLEC");
+            if source.width * source.height < 1024 {
+                words(&mut out, &[0, 0, data.len().try_into()?]);
+                out.extend(data);
+            } else {
+                words(&mut out, &[0, 4, 0]);
+                self.encoder.encode_bytes(data, &mut out)?;
+                set_length(&mut out, start + 12, start + 16)?;
+            }
+            set_length(&mut out, 180 + 4 * i, payload)?;
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum Footprint {
+    Best = 4,
+    Smallest = 8,
+}
+
+// CoreUI bitmap encoding 7 wraps an ASTC file. Metal mip levels instead
+// contain just the blocks. See blacktop/ipsw pkg/car/texture/texture.go.
+pub(super) fn image_payload(
+    mut out: Vec<u8>,
+    rgba: &[u8],
+    w: u32,
+    h: u32,
+    footprint: Footprint,
+    encoder: &mut lzfse_rust::LzfseEncoder,
+) -> Result<Vec<u8>> {
+    ensure!(
+        w < 1 << 24 && h < 1 << 24 && rgba.len() == w as usize * h as usize * 4,
+        "Invalid ASTC image dimensions"
+    );
+    let side = footprint as u8;
+    let mut file = vec![0x13, 0xab, 0xa1, 0x5c, side, side, 1];
+    for dimension in [w, h, 1] {
+        file.extend(&dimension.to_le_bytes()[..3]);
+    }
+    let opaque = rgba.chunks_exact(4).all(|p| p[3] == 255);
+    astc(&mut file, rgba, w, h, footprint, !opaque);
+    let mut compressed = Vec::new();
+    encoder.encode_bytes(&file, &mut compressed)?;
+    let pack = compressed.len() < file.len();
+    let stored = if pack { &compressed } else { &file };
+    let start = out.len();
+    out.extend(b"MLEC");
+    words(
+        &mut out,
+        &[
+            u32::from(opaque) * 2,
+            7,
+            (stored.len() + 12).try_into()?,
+            u32::from(pack),
+            stored.len().try_into()?,
+            file.len().try_into()?,
+        ],
+    );
+    out.extend(stored);
+    set_length(&mut out, 180, start)?;
+    Ok(out)
+}
+
+// One ASTC partition, direct RGBA endpoints and a 4x4 grid of two-bit weights.
+// Choose a diameter of the texel cloud, then minimize reconstruction error.
+fn astc(out: &mut Vec<u8>, image: &[u8], w: u32, h: u32, footprint: Footprint, premultiply: bool) {
+    let side = footprint as u32;
+    out.reserve((w.div_ceil(side) * h.div_ceil(side) * 16) as usize);
+    let distance = |a: [u8; 4], b: [u8; 4]| {
+        (0..4)
+            .map(|c| u32::from(a[c].abs_diff(b[c])).pow(2))
+            .sum::<u32>()
+    };
+    for y in (0..h).step_by(side as usize) {
+        for x in (0..w).step_by(side as usize) {
+            let texels: [[u8; 4]; 16] = std::array::from_fn(|i| {
+                let step = side / 4;
+                let left = x + i as u32 % 4 * step;
+                let top = y + i as u32 / 4 * step;
+                let mut sum = [0u32; 4];
+                for dy in 0..step {
+                    for dx in 0..step {
+                        let offset =
+                            (((top + dy).min(h - 1) * w + (left + dx).min(w - 1)) * 4) as usize;
+                        let p = &image[offset..offset + 4];
+                        for c in 0..4 {
+                            let value = u32::from(p[c]);
+                            sum[c] += if premultiply && c < 3 {
+                                (value * u32::from(p[3]) + 127) / 255
+                            } else {
+                                value
+                            };
+                        }
+                    }
+                }
+                let n = step * step;
+                sum.map(|v| ((v + n / 2) / n) as u8)
+            });
+            let farthest = |p| *texels.iter().max_by_key(|&&q| distance(p, q)).unwrap();
+            let mut a = farthest(texels[0]);
+            let mut b = farthest(a);
+            let light = |p: [u8; 4]| p[..3].iter().copied().map(u16::from).sum::<u16>();
+            if light(a) > light(b) {
+                std::mem::swap(&mut a, &mut b);
+            }
+            let mut block = 0x42u128 | (12 << 13);
+            for c in 0..4 {
+                let pair = u16::from_le_bytes([a[c], b[c]]);
+                block |= u128::from(pair) << (17 + 16 * c);
+            }
+            let palette = [0u16, 21, 43, 64].map(|w| {
+                std::array::from_fn(|c| {
+                    ((u16::from(a[c]) * (64 - w) + u16::from(b[c]) * w + 32) / 64) as u8
+                })
+            });
+            for (i, p) in texels.into_iter().enumerate() {
+                let k = (0..4).min_by_key(|&j| distance(p, palette[j])).unwrap();
+                block |= (k as u128).reverse_bits() >> (2 * i);
+            }
+            out.extend(block.to_le_bytes());
+        }
+    }
+}

@@ -1,0 +1,37 @@
+[package]
+name = "xactool"
+version = "0.1.0"
+license = "Apache-2.0"
+edition = "2024"
+description = "iOS asset catalog compiler for XAppStudio"
+publish = false
+repository = "https://github.com/XAppTools/xactool"
+
+[features]
+swift = []
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+hayro = "0.10"
+half = "2.7.1"
+heifer = { version = "1.12", default-features = false, features = ["heic"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff"] }
+kurbo = "0.13.2"
+svgtypes = "0.16.2"
+md-5 = "0.10.6"
+moxcms = "0.8.2"
+lzfse_rust = "0.2.1"
+plist = "1.8"
+png = "0.18.1"
+resvg = { version = "0.51.0", default-features = false, features = ["text", "system-fonts", "raster-images"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1" }
+shlex = "1.3.0"
+sha2 = "0.11"
+tempfile = "3.27"
+unicode-normalization = "0.1"
+zip = "8.6"
+
+[dev-dependencies]
+astc-decode = "0.3.1"

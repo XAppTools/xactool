@@ -1,0 +1,4 @@
+module CXActool {
+    header "xactool.h"
+    export *
+}
