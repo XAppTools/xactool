@@ -45,6 +45,7 @@ impl Cache {
         file: &str,
         data: &[u8],
         traits: Traits,
+        encoding: (Option<&str>, u16),
         resizing: Option<&serde_json::Value>,
         insets: Option<&serde_json::Value>,
         compile: impl FnOnce() -> Result<Vec<u8>>,
@@ -54,8 +55,10 @@ impl Cache {
         let options = serde_json::to_vec(&(
             file,
             traits.scale,
+            encoding,
             traits.intent as u32,
             traits.keeps_vector,
+            traits.mirror,
             traits.gamut,
             traits.space,
             traits.astc.map(|f| f as u8),

@@ -72,6 +72,7 @@ fn invoke(
                 .chain(&mut args.compile)
                 .chain(&mut args.export_dependency_info)
                 .chain(&mut args.output_partial_info_plist)
+                .chain(&mut args.flattened_app_icon_path)
                 .chain(&mut args.generate_swift_asset_symbols)
                 .chain(&mut args.generate_objc_asset_symbols)
                 .chain(&mut args.generate_asset_symbol_index)

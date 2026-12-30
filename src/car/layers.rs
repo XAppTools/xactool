@@ -11,6 +11,7 @@ const GRADIENT: u16 = 247;
 pub struct Link {
     scale: u16,
     device: u16,
+    direction: u16,
     frame: [u32; 4],
     id: u16,
     part: u16,
@@ -65,6 +66,7 @@ impl Catalog {
         Ok(Link {
             scale: 0,
             device: 0,
+            direction: 0,
             frame: [0; 4],
             id: *id,
             part: *part,
@@ -250,12 +252,15 @@ pub(super) fn write_links(data: &mut Vec<u8>, children: &[Link]) -> Result<()> {
                             h,
                             l.blend,
                             l.opacity.to_bits(),
-                            16 + 4 * u32::from(l.scale != 0) + 4 * u32::from(l.device != 0),
+                            16 + 4 * u32::from(l.scale != 0)
+                                + 4 * u32::from(l.device != 0)
+                                + 4 * u32::from(l.direction != 0),
                         ],
                     );
                     for (attr, value) in [
                         (1u16, 85),
                         (2, l.part),
+                        (4, l.direction),
                         (12, l.scale),
                         (15, l.device),
                         (17, l.id),
@@ -291,14 +296,15 @@ pub(super) fn write_links(data: &mut Vec<u8>, children: &[Link]) -> Result<()> {
 }
 pub(super) fn sprite_links(
     data: &mut Vec<u8>,
-    ids: &mut [u16],
+    ids: &mut [(u16, u16)],
     scale: u16,
     device: u16,
 ) -> Result<()> {
     ids.sort_unstable();
     let children = ids
         .iter()
-        .map(|&id| Link {
+        .map(|&(direction, id)| Link {
+            direction,
             id,
             part: IMAGE,
             opacity: 1.,

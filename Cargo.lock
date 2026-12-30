@@ -1876,6 +1876,7 @@ dependencies = [
  "anyhow",
  "astc-decode",
  "clap",
+ "flate2",
  "half",
  "hayro",
  "heifer",

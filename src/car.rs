@@ -9,6 +9,7 @@ pub mod layers;
 mod recognition;
 pub mod sheets;
 pub mod texture;
+mod wide;
 pub const TINTED: u16 = 10;
 pub const ICON: u16 = 220;
 pub const IMAGE: u16 = 181;
@@ -42,6 +43,7 @@ pub struct Traits {
     pub heif: bool,
     pub intent: Intent,
     pub keeps_vector: bool,
+    pub mirror: bool,
     pub space: bool,
     pub astc: Option<texture::Footprint>,
     pub gamut: u16,
@@ -452,7 +454,7 @@ impl Source<'_> {
         geometry: Option<&geometry::Geometry>,
     ) -> Vec<u8> {
         let (w, h) = (self.width, self.height);
-        let bitmap = matches!(format, b"BGRA" | b" 8AG");
+        let bitmap = matches!(format, b"BGRA" | b" 8AG" | b"WBGR");
         let mut out = b"ISTC".to_vec();
         let (x, y) = if bitmap || layout == 1019 {
             (w, h)
@@ -504,7 +506,12 @@ impl Source<'_> {
             ],
         );
         if bitmap && !matches!(layout, 1003 | 1007 | 1008) {
-            let stride = (w * if format == b" 8AG" { 2 } else { 4 }).next_multiple_of(32);
+            let stride = (w * match format {
+                b" 8AG" => 2,
+                b"WBGR" => 8,
+                _ => 4,
+            })
+            .next_multiple_of(32);
             words(&mut out, &[1007, 4, stride]);
         }
         let len = out.len() as u32 - 184;
@@ -519,10 +526,10 @@ impl Source<'_> {
         encoder: &mut LzfseEncoder,
     ) -> Result<Vec<u8>> {
         let mut out = if let Some((format, space)) = vector {
-            self.header(4, 0, format, space, 9, None)
+            self.header(4 | (u32::from(t.mirror) << 6), 0, format, space, 9, None)
         } else {
             self.header(
-                t.intent as u32 | (u32::from(t.keeps_vector) << 8),
+                t.intent as u32 | (u32::from(t.mirror) << 6) | (u32::from(t.keeps_vector) << 8),
                 100 * u32::from(t.scale.max(1)),
                 if t.heif { b"FIEH" } else { b"GEPJ" },
                 0,
@@ -533,6 +540,51 @@ impl Source<'_> {
         raw_payload(&mut out, bytes, vector.map(|_| encoder))?;
         Ok(out)
     }
+    pub fn raster(
+        &self,
+        mut image: image::RgbaImage,
+        mut traits: Traits,
+        color_space: u16,
+        compression: Option<&str>,
+        encoder: &mut LzfseEncoder,
+        geometry: Option<&geometry::Geometry>,
+    ) -> Result<Vec<u8>> {
+        // The gamut selector stays in the catalog key. The CSI records the
+        // actual color space, which can differ from the display selector.
+        traits.gamut = color_space;
+        let bitmap = |pixels: &image::RgbaImage, encoder: &mut LzfseEncoder| {
+            self.bitmap(pixels, traits, false, encoder, geometry)
+        };
+        if !matches!(compression, Some("automatic" | "lossy")) {
+            return bitmap(&image, encoder);
+        }
+        let automatic = compression == Some("automatic");
+        let lossless = automatic.then(|| bitmap(&image, encoder)).transpose()?;
+        let candidate = if geometry.is_none() && image.pixels().all(|p| p[3] == 255) {
+            use image::ImageEncoder;
+            let mut jpeg = Vec::new();
+            let mut writer = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90);
+            if color_space == 1 {
+                writer.set_icc_profile(moxcms::ColorProfile::new_display_p3().encode()?)?;
+            }
+            writer.encode_image(&image::DynamicImage::ImageRgba8(image).into_rgb8())?;
+            self.preserved(&jpeg, traits, None, encoder)?
+        } else {
+            // JPEG cannot carry transparency or the cap inset records.
+            // Quantize only straight RGB, preserving all alpha samples.
+            for pixel in image.pixels_mut() {
+                for value in &mut pixel.0[..3] {
+                    let six = (u16::from(*value) * 63 + 127) / 255;
+                    *value = ((six * 255 + 31) / 63) as u8;
+                }
+            }
+            bitmap(&image, encoder)?
+        };
+        Ok(lossless
+            .filter(|data| data.len() <= candidate.len())
+            .unwrap_or(candidate))
+    }
+
     pub fn bitmap(
         &self,
         rgba: &[u8],
@@ -541,7 +593,10 @@ impl Source<'_> {
         encoder: &mut LzfseEncoder,
         geometry: Option<&geometry::Geometry>,
     ) -> Result<Vec<u8>> {
-        let flags = (t.intent as u32) | (u32::from(vector) << 2) | (u32::from(t.keeps_vector) << 8);
+        let flags = (t.intent as u32)
+            | (u32::from(t.mirror) << 6)
+            | (u32::from(vector) << 2)
+            | (u32::from(t.keeps_vector) << 8);
         let out = self.header(
             flags,
             100 * u32::from(t.scale.max(1)),

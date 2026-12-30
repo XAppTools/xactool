@@ -9,6 +9,86 @@ use std::{
     path::{Path, PathBuf},
 };
 
+enum Level {
+    Byte(RgbaImage),
+    Float(image::Rgba32FImage),
+}
+impl Level {
+    fn dimensions(&self) -> (u32, u32) {
+        match self {
+            Self::Byte(p) => p.dimensions(),
+            Self::Float(p) => p.dimensions(),
+        }
+    }
+    fn opaque(&self) -> bool {
+        match self {
+            Self::Byte(p) => p.pixels().all(|px| px[3] == 255),
+            Self::Float(p) => p.pixels().all(|px| px[3] == 1.),
+        }
+    }
+    fn smaller(&self, w: u32, h: u32) -> Self {
+        use image::imageops::{FilterType, resize};
+        match self {
+            Self::Byte(p) => Self::Byte(resize(p, w, h, FilterType::Triangle)),
+            Self::Float(p) => Self::Float(resize(p, w, h, FilterType::Triangle)),
+        }
+    }
+    fn read(raw: &[u8], float: bool, interpretation: u32, flip: bool) -> Result<Self> {
+        use image::imageops::flip_vertical_in_place;
+        use std::io::Cursor;
+        let colors = interpretation != 0;
+        if float {
+            let (mut pixels, orientation) = match image::guess_format(raw).ok() {
+                Some(image::ImageFormat::Png) => assets::float_raster(
+                    image::codecs::png::PngDecoder::new(Cursor::new(raw))?,
+                    colors,
+                    false,
+                )?,
+                Some(image::ImageFormat::Tiff) => assets::float_raster(
+                    image::codecs::tiff::TiffDecoder::new(Cursor::new(raw))?,
+                    colors,
+                    false,
+                )?,
+                _ => (
+                    image::DynamicImage::ImageRgba8(assets::texture_image(raw, colors)?)
+                        .into_rgba32f(),
+                    1,
+                ),
+            };
+            ensure!(
+                orientation == 1,
+                "Normalize the orientation of the texture source"
+            );
+            if flip {
+                flip_vertical_in_place(&mut pixels);
+            }
+            if interpretation == 2 {
+                for pixel in pixels.pixels_mut() {
+                    let a = pixel[3];
+                    for c in &mut pixel.0[..3] {
+                        *c *= a;
+                    }
+                }
+            }
+            Ok(Self::Float(pixels))
+        } else {
+            let mut pixels = assets::texture_image(raw, colors)?;
+            if flip {
+                flip_vertical_in_place(&mut pixels);
+            }
+            if interpretation == 2 {
+                for pixel in pixels.pixels_mut() {
+                    let a = u16::from(pixel[3]);
+                    for c in &mut pixel.0[..3] {
+                        *c = ((u16::from(*c) * a + 127) / 255) as u8;
+                    }
+                }
+            }
+            Ok(Self::Byte(pixels))
+        }
+    }
+}
+
 impl Catalog {
     pub fn texture(
         &mut self,
@@ -38,23 +118,6 @@ impl Catalog {
             Some("top-left") => true,
             Some(other) => bail!("Unsupported texture origin {other}"),
         };
-        let read = |folder: &Path, file: &str| -> Result<RgbaImage> {
-            let raw = assets::read(folder, file)?;
-            let mut image = assets::texture_image(&raw, interpretation != 0)
-                .with_context(|| file.to_owned())?;
-            if flip {
-                image::imageops::flip_vertical_in_place(&mut image);
-            }
-            if interpretation == 2 {
-                for p in image.pixels_mut() {
-                    let a = u16::from(p[3]);
-                    for c in &mut p.0[..3] {
-                        *c = ((u16::from(*c) * a + 127) / 255) as u8;
-                    }
-                }
-            }
-            Ok(image)
-        };
         let id = self.register(name, 0).1;
         for (i, (slot, folders, requested)) in variants.iter().enumerate() {
             // Slots are sorted by idiom, memory, then minimum graphics class.
@@ -76,6 +139,15 @@ impl Catalog {
                     "astc-8x8-sRGB" => 194,
                     other => bail!("Unsupported texture pixel-format {other}"),
                 }),
+            };
+            let read = |folder: &Path, file: &str| {
+                Level::read(
+                    &assets::read(folder, file)?,
+                    matches!(explicit, Some(25 | 65 | 115 | 555)),
+                    interpretation,
+                    flip,
+                )
+                .with_context(|| file.to_owned())
             };
             let format_for = |gpu| {
                 explicit.unwrap_or(match (gpu >= 2, interpretation == 0) {
@@ -166,7 +238,7 @@ impl Catalog {
                 images.iter().all(|i| i.dimensions() == (w, h)) && ends.iter().all(|&e| e == end),
                 "Cube faces must have the same size and level count"
             );
-            let opaque = images.iter().all(|i| i.pixels().all(|p| p[3] == 255));
+            let opaque = images.iter().all(Level::opaque);
             let texture_type = if folders.len() == 6 { 5 } else { 1 };
 
             let source = Source {
@@ -226,12 +298,7 @@ impl Catalog {
                         *image = if let Some(file) = files.get(&index) {
                             read(folder, file)?
                         } else {
-                            image::imageops::resize(
-                                &*image,
-                                width,
-                                height,
-                                image::imageops::FilterType::Triangle,
-                            )
+                            image.smaller(width, height)
                         };
                         ensure!(
                             image.dimensions() == (width, height),
@@ -272,7 +339,7 @@ impl Catalog {
         Ok(())
     }
 
-    fn level(&mut self, source: &Source, images: &[RgbaImage], format: u32) -> Result<Vec<u8>> {
+    fn level(&mut self, source: &Source, images: &[Level], format: u32) -> Result<Vec<u8>> {
         let mut out = source.header(0, 100, b"BGRA", 0, 1008, None);
         // CSI stores N+1 offsets relative to the end of the resource list.
         let count = images.len();
@@ -293,8 +360,8 @@ impl Catalog {
         let mut blocks = Vec::new();
         for (i, image) in images.iter().enumerate() {
             blocks.clear();
-            match format {
-                186 | 204 | 194 | 212 => {
+            let data: &[u8] = match (format, image) {
+                (186 | 204 | 194 | 212, Level::Byte(image)) => {
                     let footprint = if matches!(format, 194 | 212) {
                         Footprint::Smallest
                     } else {
@@ -308,13 +375,15 @@ impl Catalog {
                         footprint,
                         false,
                     );
+                    &blocks
                 }
-                10 | 30 => {
+                (10 | 30, Level::Byte(image)) => {
                     for p in image.pixels() {
                         blocks.extend_from_slice(&p.0[..if format == 10 { 1 } else { 2 }]);
                     }
+                    &blocks
                 }
-                25 | 65 | 115 => {
+                (25 | 65 | 115, Level::Float(image)) => {
                     let channels = if format == 25 {
                         1
                     } else if format == 65 {
@@ -324,25 +393,22 @@ impl Catalog {
                     };
                     for p in image.pixels() {
                         for &v in &p.0[..channels] {
-                            blocks.extend(half::f16::from_f32(f32::from(v) / 255.).to_le_bytes());
+                            blocks.extend(half::f16::from_f32(v).to_le_bytes());
                         }
                     }
+                    &blocks
                 }
-                555 => {
+                (555, Level::Float(image)) => {
                     for p in image.pixels() {
                         // Metal BGR10_XR_sRGB maps [0,1] to codes [384,894].
-                        let xr = |v: u8| 384 + 2 * u32::from(v);
+                        let xr = |v: f32| (384. + 510. * v).round().clamp(0., 1023.) as u32;
                         blocks
                             .extend((xr(p[2]) | (xr(p[1]) << 10) | (xr(p[0]) << 20)).to_le_bytes());
                     }
+                    &blocks
                 }
-                70 | 71 => {}
+                (70 | 71, Level::Byte(image)) => image.as_raw(),
                 _ => bail!("Invalid Metal pixel format {format}"),
-            }
-            let data: &[u8] = if matches!(format, 70 | 71) {
-                image
-            } else {
-                &blocks
             };
             let start = out.len();
             out.extend(b"MLEC");

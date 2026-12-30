@@ -27,12 +27,13 @@ pub struct Entry {
     pub size: Option<String>,
     pub scale: Option<String>,
     platform: Option<String>,
-    language_direction: Option<String>,
+    pub language_direction: Option<String>,
     pub extent: Option<String>,
     pub orientation: Option<String>,
     pub minimum_system_version: Option<String>,
     pub appearances: Vec<Value>,
     display_gamut: Option<String>,
+    color_space: Option<String>,
     pub color: Option<Value>,
     #[serde(alias = "universial-type-identifier")]
     universal_type_identifier: Option<String>,
@@ -66,7 +67,7 @@ impl Entry {
 
     fn rendition_traits(&self) -> Result<Traits> {
         let astc = match self.compression_type.as_deref() {
-            None | Some("lossless" | "automatic") => None,
+            None | Some("lossless" | "automatic" | "lossy") => None,
             Some("gpu-optimized-best") => Some(car::texture::Footprint::Best),
             Some("gpu-optimized-smallest") => Some(car::texture::Footprint::Smallest),
             Some(other) => bail!(
@@ -76,6 +77,7 @@ impl Entry {
         };
         let device = match self.idiom.as_deref().unwrap_or("universal") {
             "iphone" => 1,
+            "car" | "carplay" => 4,
             "ipad" => 2,
             "ios-marketing" => 6,
             "universal" => 0,
@@ -429,12 +431,8 @@ fn load_entry(
         }
         "stickersiconset" => Kind::StickerIcon,
         "spriteatlas" => {
-            ensure!(
-                prefix.is_empty(),
-                "Namespaced sprite atlases are unsupported"
-            );
             let mut sprites = vec![];
-            load(&path, "", args, &mut sprites, warnings)?;
+            load(&path, prefix, args, &mut sprites, warnings)?;
             ensure!(
                 sprites.iter().all(|s| matches!(s.kind, Kind::Image)),
                 "Expected image sets in {}",
@@ -486,12 +484,45 @@ fn load_entry(
     if metadata_only && !json[field].is_array() {
         bail!("Unsupported or invalid {field} in {}", path.display());
     }
+    if matches!(kind, Kind::Symbol) && json.get(field).is_none() {
+        return Ok(());
+    }
     let mut entries: Vec<Entry> = if matches!(kind, Kind::Atlas(_)) {
         vec![]
     } else {
         serde_json::from_value(json[field].take())
             .with_context(|| format!("Invalid {field} in {}", path.display()))?
     };
+    if matches!(kind, Kind::Image) {
+        for entry in &mut entries {
+            if entry.compression_type.is_none() {
+                entry.compression_type = json["properties"]
+                    .get("compression-type")
+                    .map(|v| serde_json::from_value(v.clone()))
+                    .transpose()?;
+            }
+            if entry.color_space.is_none() {
+                entry.color_space = json["properties"]
+                    .get("color-space")
+                    .map(|v| serde_json::from_value(v.clone()))
+                    .transpose()?;
+            }
+        }
+    }
+    if matches!(kind, Kind::Image | Kind::Symbol) {
+        entries.retain(|e| {
+            if let Some(direction) = &e.language_direction
+                && !matches!(direction.as_str(), "left-to-right" | "right-to-left")
+            {
+                warnings.push(crate::Diagnostic {
+                    location: Some(crate::Location::at(&path).0),
+                    message: format!("Skipping unknown language-direction {direction}"),
+                });
+                return false;
+            }
+            true
+        });
+    }
     let has_slots = !entries.is_empty();
     for language in entries.iter().filter_map(|e| e.locale.as_deref()) {
         ensure!(
@@ -515,12 +546,27 @@ fn load_entry(
         match e.idiom.as_deref() {
             None | Some("universal") => true,
             Some("iphone") => args.device("iphone"),
-            Some("ipad") => args.device("ipad"),
+            Some("ipad") => {
+                args.device("ipad")
+                    && !(matches!(kind, Kind::Image) && e.scale.as_deref() == Some("3x"))
+            }
+            Some("car" | "carplay") => {
+                matches!(kind, Kind::Image | Kind::Color)
+                    && (args.target_device.is_empty()
+                        || args.target_device.iter().any(|d| d == "car")
+                        || args.device("iphone") && args.device("ipad"))
+                    && e.scale.as_deref() != Some("1x")
+            }
             Some("ios-marketing") => matches!(kind, Kind::Icon),
             Some("mac" | "tv" | "watch" | "vision") => false,
             _ => metadata_only,
         }
     });
+    if matches!(kind, Kind::Image) && entries.iter().any(|e| e.language_direction.is_none()) {
+        for entry in &mut entries {
+            entry.language_direction = None;
+        }
+    }
     if let Some(profile) = args.profile
         && matches!(kind, Kind::Image | Kind::Color | Kind::Data | Kind::Texture)
     {
@@ -572,9 +618,11 @@ fn load_entry(
         && !entries.is_empty()
         && entries.iter().all(|e| {
             matches!(e.idiom.as_deref(), None | Some("universal"))
-                && e.filename
-                    .as_deref()
-                    .is_some_and(|s| s.ends_with(".arreferenceimage") || s.ends_with(".arobject"))
+                && e.filename.as_deref().is_some_and(|s| {
+                    s.ends_with(".arreferenceimage")
+                        || s.ends_with(".arimageset")
+                        || s.ends_with(".arobject")
+                })
         })
     {
         Kind::Recognition
@@ -588,6 +636,7 @@ fn load_entry(
         entries,
         intent: json["properties"]
             .get("template-rendering-intent")
+            .or_else(|| json["info"].get("template-rendering-intent"))
             .map(|v| serde_json::from_value(v.clone()))
             .transpose()?
             .unwrap_or_default(),
@@ -811,6 +860,17 @@ impl Asset {
         });
         values
             .retain(|(_, t)| args.device("iphone") || !pad.contains(&Traits { astc: None, ..*t }));
+        // An explicit wide-gamut slot takes priority over a derived one.
+        let wide_slots: HashSet<_> = values
+            .iter()
+            .filter(|(_, t)| t.gamut == 1)
+            .map(|(_, t)| Traits {
+                gamut: 0,
+                scale: t.scale.max(1),
+                astc: None,
+                ..*t
+            })
+            .collect();
         let plans = (matches!(self.kind, Kind::Image) && values.iter().any(|(e, _)| vector(e)))
             .then(|| plan_images(&values, self.preserve_vector, args.profile));
         for (index, (e, mut t)) in values.into_iter().enumerate() {
@@ -834,7 +894,7 @@ impl Asset {
                 Kind::Image | Kind::Symbol => {
                     let plan = plans.as_ref().map(|p| &p[index]);
                     // A plain vector occupies the scale-zero image key.
-                    if plan.is_some() && !vector(e) {
+                    if matches!(self.kind, Kind::Image) && !vector(e) {
                         t.scale = t.scale.max(1);
                     }
                     if vector(e) && plan.is_some_and(|p| p.source.is_none() && p.scales.is_empty())
@@ -843,6 +903,56 @@ impl Asset {
                     }
                     let file = e.filename.as_deref().context("Missing filename")?;
                     let data = read(&self.path, file)?;
+                    if matches!(self.kind, Kind::Image)
+                        && t.astc.is_none()
+                        && t.gamut == 0
+                        && e.display_gamut.is_none()
+                        && args.profile.is_none_or(|p| p.p3)
+                        && !wide_slots.contains(&t)
+                        && e.resizing.is_none()
+                        && e.alignment_insets.is_none()
+                        && !matches!(e.compression_type.as_deref(), Some("lossy"))
+                    {
+                        let ext = file.rsplit('.').next().unwrap().to_ascii_lowercase();
+                        let p3 =
+                            matches!(e.color_space.as_deref(), Some("display-p3" | "display-P3"));
+                        let high = match ext.as_str() {
+                            "png" if p3 || data.get(24) == Some(&16) => Some(float_raster(
+                                image::codecs::png::PngDecoder::new(Cursor::new(&data))?,
+                                true,
+                                p3,
+                            )?),
+                            "tif" | "tiff" => {
+                                let decoder =
+                                    image::codecs::tiff::TiffDecoder::new(Cursor::new(&data))?;
+                                if p3
+                                    || decoder.color_type().bytes_per_pixel()
+                                        > decoder.color_type().channel_count()
+                                {
+                                    Some(float_raster(decoder, true, p3)?)
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some((image, orientation)) = high {
+                            let wide = Traits {
+                                gamut: 1,
+                                intent: self.intent_for(e),
+                                ..t
+                            };
+                            let src = Source {
+                                file,
+                                width: image.width(),
+                                height: image.height(),
+                                orientation,
+                            };
+                            let record = src.wide(&image, wide, p3, &mut car.encoder)?;
+                            car.add(&self.name, wide, car::IMAGE, record);
+                        }
+                    }
+                    t.mirror = mirror && matches!(self.kind, Kind::Image);
                     t.space = args.optimization.as_deref() == Some("space");
                     if matches!(self.kind, Kind::Symbol)
                         && let Some(symbol) =
@@ -902,12 +1012,21 @@ impl Asset {
         let source = plan.map_or(Some((1, car::VECTOR)), |p| p.source);
         let ext = file.rsplit('.').next().unwrap().to_ascii_lowercase();
         t.keeps_vector = self.preserve_vector || plan.is_none() && ext == "svg";
+        let color_space = match entry.color_space.as_deref() {
+            None => t.gamut,
+            Some("srgb" | "sRGB") => 0,
+            Some("display-p3" | "display-P3") => 1,
+            Some(value) => bail!("Unsupported image color-space {value}"),
+        };
+        let compression = entry.compression_type.as_deref();
         match ext.as_str() {
             "png" | "tif" | "tiff" | "jpeg" | "jpg"
-                if t.astc.is_some() || !matches!(ext.as_str(), "jpeg" | "jpg") =>
+                if t.astc.is_some()
+                    || entry.color_space.is_some()
+                    || !matches!(ext.as_str(), "jpeg" | "jpg") =>
             {
                 let mut compile = || {
-                    let (image, orientation) = decode_raster(&data, &ext, t.gamut)?;
+                    let (image, orientation) = decode_raster(&data, &ext, color_space)?;
                     let (image, geometry) = car::geometry::prepare(
                         image,
                         entry.resizing.as_ref(),
@@ -919,13 +1038,21 @@ impl Asset {
                         height: image.height(),
                         orientation,
                     };
-                    src.bitmap(&image, t, false, &mut car.encoder, geometry.as_ref())
+                    src.raster(
+                        image,
+                        t,
+                        color_space,
+                        compression,
+                        &mut car.encoder,
+                        geometry.as_ref(),
+                    )
                 };
                 let bytes = match &args.cache {
                     Some(cache) => cache.raster(
                         file,
                         &data,
                         t,
+                        (compression, color_space),
                         entry.resizing.as_ref(),
                         entry.alignment_insets.as_ref(),
                         compile,
@@ -934,8 +1061,8 @@ impl Asset {
                 };
                 car.add(&self.name, t, car::IMAGE, bytes);
             }
-            "jpeg" | "jpg" | "heic" | "heif" => {
-                t.heif = matches!(ext.as_str(), "heic" | "heif");
+            "jpeg" | "jpg" | "heic" | "heif" | "avci" => {
+                t.heif = matches!(ext.as_str(), "heic" | "heif" | "avci");
                 let (width, height, orientation) = if t.heif {
                     heif::info(&data)?
                 } else {
@@ -1051,8 +1178,10 @@ impl Asset {
                         &Default::default(),
                         &Default::default(),
                         &hayro::PixmapSettings {
-                            x_scale: factor,
-                            y_scale: factor,
+                            // hayro truncates the canvas. Size it to the rounded
+                            // dimensions selected above, including fractional PDF pages.
+                            x_scale: (width as f32 / w).next_up(),
+                            y_scale: (height as f32 / h).next_up(),
                             ..Default::default()
                         },
                     );
@@ -1086,6 +1215,9 @@ pub fn png(data: &[u8]) -> Result<(RgbaImage, u32)> {
     )
 }
 pub fn decode_raster(data: &[u8], ext: &str, gamut: u16) -> Result<(RgbaImage, u32)> {
+    if ext == "png" && data.get(12..16) == Some(b"CgBI") {
+        return Ok((crate::cgbi::decode(data)?, 1));
+    }
     if ext == "png" {
         raster(
             image::codecs::png::PngDecoder::new(Cursor::new(data))?,
@@ -1136,6 +1268,48 @@ pub fn texture_image(bytes: &[u8], colors: bool) -> Result<RgbaImage> {
         "Normalize the orientation of the texture source"
     );
     Ok(image)
+}
+pub fn float_raster(
+    mut decoder: impl ImageDecoder,
+    colors: bool,
+    p3: bool,
+) -> Result<(image::Rgba32FImage, u32)> {
+    let (w, h) = decoder.dimensions();
+    dimensions(w, h)?;
+    let orientation = decoder.orientation()?.to_exif().into();
+    let profile = if colors { decoder.icc_profile()? } else { None };
+    let mut image = image::DynamicImage::from_decoder(decoder)?.into_rgba32f();
+    if let Some(bytes) = profile {
+        let source =
+            ColorProfile::new_from_slice(&bytes).context("Invalid embedded ICC profile")?;
+        let target = if p3 {
+            ColorProfile::new_display_p3()
+        } else {
+            ColorProfile::new_srgb()
+        };
+        let layout = match source.color_space {
+            DataColorSpace::Rgb => Layout::Rgba,
+            DataColorSpace::Gray => Layout::GrayAlpha,
+            _ => bail!("Unsupported floating point ICC profile"),
+        };
+        let transform =
+            source.create_transform_f32(layout, &target, Layout::Rgba, Default::default())?;
+        let mut row = Vec::with_capacity(w as usize * 4);
+        for dst in image.chunks_exact_mut(w as usize * 4) {
+            row.clear();
+            if source.color_space == DataColorSpace::Gray {
+                row.extend(dst.chunks_exact(4).flat_map(|p| [p[0], p[3]]));
+            } else {
+                row.extend_from_slice(dst)
+            }
+            transform.transform(&row, dst)?;
+        }
+    }
+    ensure!(
+        image.iter().all(|v| v.is_finite() && v.abs() <= 65504.),
+        "Invalid floating point image sample"
+    );
+    Ok((image, orientation))
 }
 fn raster(mut decoder: impl ImageDecoder, gamut: Option<u16>) -> Result<(RgbaImage, u32)> {
     let (w, h) = decoder.dimensions();

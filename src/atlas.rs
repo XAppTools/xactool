@@ -25,6 +25,9 @@ pub(crate) struct Sprite {
     pub x: u32,
     pub y: u32,
     pub intent: Intent,
+    pub direction: u16,
+    pub mirror: bool,
+    pub trim: Option<[u32; 4]>,
 }
 
 impl Page {
@@ -78,10 +81,13 @@ pub fn compile(
     outputs: &mut Outputs,
     mut car: Option<&mut Catalog>,
 ) -> Result<()> {
-    ensure!(
-        !name.is_empty() && !name.contains(['/', ':', '\\']),
-        "Invalid sprite atlas name"
-    );
+    let native = car.is_some();
+    let valid_name = |s: &str| {
+        (native || !s.contains('/'))
+            && s.split('/')
+                .all(|part| !matches!(part, "" | "." | "..") && !part.contains([':', '\\']))
+    };
+    ensure!(valid_name(name), "Invalid sprite atlas name");
     let dir = dir.join(format!("{name}.atlasc"));
     if dir.try_exists()? {
         ensure!(
@@ -92,10 +98,17 @@ pub fn compile(
     let mut groups = BTreeMap::new();
     for sprite in sprites {
         ensure!(
-            !sprite.name.contains(['/', ':', '\\']),
+            valid_name(&sprite.name),
             "Invalid sprite name {}",
             sprite.name
         );
+        let mirror = sprite.entries.first().is_some_and(|first| {
+            first.language_direction.is_some()
+                && sprite
+                    .entries
+                    .iter()
+                    .all(|e| e.language_direction == first.language_direction)
+        });
         for entry in &sprite.entries {
             let Some(file) = entry.filename.as_deref().filter(|s| !s.is_empty()) else {
                 continue;
@@ -111,7 +124,10 @@ pub fn compile(
                 .or_insert_with(BTreeMap::new);
             ensure!(
                 group
-                    .insert(&sprite.name, (&sprite.path, file, sprite.intent_for(entry)))
+                    .insert(
+                        (t.direction, &sprite.name),
+                        (&sprite.path, file, sprite.intent_for(entry), mirror)
+                    )
                     .is_none(),
                 "Duplicate sprite slot {file}"
             );
@@ -121,7 +137,7 @@ pub fn compile(
     if let Some(catalog) = car.as_deref_mut() {
         let names = groups
             .values()
-            .flat_map(|group| group.keys().map(|s| s.as_str()))
+            .flat_map(|group| group.keys().map(|(_, s)| s.as_str()))
             .collect();
         catalog.sprite_names(name, names)?;
     }
@@ -157,7 +173,7 @@ pub fn compile(
             }
             Ok(())
         };
-        for (sprite, (folder, file, intent)) in entries {
+        for ((direction, sprite), (folder, file, intent, mirror)) in entries {
             let data = assets::read(folder, file)?;
             let reader =
                 image::ImageReader::new(std::io::Cursor::new(&data)).with_guessed_format()?;
@@ -166,7 +182,28 @@ pub fn compile(
                 w > 0 && h > 0 && w <= LIMIT - 2 && h <= LIMIT - 2,
                 "Invalid sprite dimensions for {file}"
             );
-            let (sw, sh) = (w + 2, h + 2);
+            let mut image = image::load_from_memory(&data)?.into_rgba8();
+            let mut trim = None;
+            if native {
+                let (mut x, mut y, mut right, mut bottom) = (w, h, 0, 0);
+                for (i, j, p) in image.enumerate_pixels() {
+                    if p[3] != 0 {
+                        x = x.min(i);
+                        y = y.min(j);
+                        right = right.max(i + 1);
+                        bottom = bottom.max(j + 1);
+                    }
+                }
+                if right == 0 {
+                    (x, y, right, bottom) = (0, 0, 1, 1);
+                }
+                if (x, y, right, bottom) != (0, 0, w, h) {
+                    trim = Some([w, h, x, y]);
+                    image =
+                        image::imageops::crop_imm(&image, x, y, right - x, bottom - y).to_image();
+                }
+            }
+            let (sw, sh) = (image.width() + 2, image.height() + 2);
             // Start the next shelf inside the existing width. A wider sprite
             // gets a fresh page to avoid padding all preceding rows.
             if page.row_x + sw > LIMIT && sw <= page.width {
@@ -178,12 +215,19 @@ pub fn compile(
                 page = Page::default();
                 n += 1;
             }
-            let image = image::load_from_memory(&data)?.into_rgba8();
+
             page.width = page.width.max(page.row_x + sw);
             page.height = page.height.max(page.row_y + sh);
             page.sprites.push(Sprite {
                 name: sprite.clone(),
-                file: format!("{sprite}{suffix}{idiom}.png"),
+                file: if native {
+                    file.to_owned()
+                } else {
+                    format!("{sprite}{suffix}{idiom}.png")
+                },
+                direction,
+                mirror,
+                trim,
                 img: image,
                 x: page.row_x + 1,
                 y: page.row_y + 1,

@@ -3,6 +3,7 @@ mod atlas;
 mod bom;
 mod cache;
 mod car;
+mod cgbi;
 mod composer;
 mod device;
 mod glyph;
@@ -132,7 +133,7 @@ struct Args {
     #[arg(long, hide = true)]
     complication: Option<String>,
     #[arg(long, hide = true)]
-    flattened_app_icon_path: Option<String>,
+    flattened_app_icon_path: Option<PathBuf>,
     #[arg(long, hide = true)]
     leaderboard_identifier_prefix: Option<String>,
     #[arg(long, hide = true)]
@@ -160,7 +161,7 @@ impl Args {
     }
     fn select_devices(&mut self) -> Result<()> {
         self.target_device
-            .retain(|d| matches!(d.as_str(), "iphone" | "ipad"));
+            .retain(|d| matches!(d.as_str(), "iphone" | "ipad" | "car"));
         let Some(model) = self
             .filter_for_thinning_device_configuration
             .as_deref()
@@ -359,6 +360,7 @@ fn compile(
     assets: &[assets::Asset],
     dir: &Path,
     outputs: &mut Outputs,
+    warnings: &mut Vec<Diagnostic>,
 ) -> Result<Option<packs::Manifest>> {
     let blocked = assets
         .iter()
@@ -392,7 +394,13 @@ fn compile(
         .chain(&args.alternate_app_icon)
         .collect();
     let mut seen = BTreeSet::new();
-    let native_atlas = args.optimization.as_deref() == Some("space");
+    let native_atlas = args.optimization.as_deref() == Some("space") || assets.iter().any(|a|matches!(&a.kind,assets::Kind::Atlas(sprites) if a.name.contains('/') || sprites.iter().any(|s|s.entries.iter().any(|e|e.language_direction.is_some()))));
+    if args.flattened_app_icon_path.is_some() {
+        ensure!(
+            args.app_icon.is_some(),
+            "Specify --app-icon with --flattened-app-icon-path"
+        );
+    }
     if native_atlas {
         let mut names: BTreeSet<_> = assets.iter().map(|asset| &asset.name).collect();
         for asset in assets {
@@ -468,6 +476,24 @@ fn compile(
             ensure!(seen.insert(&asset.name), "Duplicate icon {}", asset.name);
             let icons = icons::Icons::compile(asset, args, &mut car, &mut info)
                 .with_context(|| Location::at(&asset.path))?;
+            if args.app_icon.as_ref() == Some(&asset.name) {
+                if !args.skip_app_store_deployment
+                    && args.platform != "iphonesimulator"
+                    && !icons.has_store_icon
+                {
+                    warnings.push(Diagnostic {
+                        location: Some(Location::at(&asset.path).0),
+                        message: "Include a 1024x1024 App Store icon for distribution.".into(),
+                    });
+                }
+                if let Some(path) = &args.flattened_app_icon_path {
+                    let bytes = icons.flattened.context("No base icon to flatten")?;
+                    ensure!(
+                        outputs.insert(path.clone(), bytes).is_none(),
+                        "Conflicting flattened icon output"
+                    );
+                }
+            }
             for (name, data) in icons.files {
                 ensure!(
                     outputs.insert(dir.join(&name), data).is_none(),
@@ -506,11 +532,19 @@ fn compile(
         if let Some(name) = &args.widget_background_color {
             info["NSWidgetBackgroundColorName"] = json!(name);
         }
-        outputs.insert(path.clone(), xml(&info)?);
+        ensure!(
+            outputs.insert(path.clone(), xml(&info)?).is_none(),
+            "Conflicting partial plist output"
+        );
     }
-    outputs.insert(
-        dir.join("Assets.car"),
-        car.finish(args.deployment_target())?,
+    ensure!(
+        outputs
+            .insert(
+                dir.join("Assets.car"),
+                car.finish(args.deployment_target())?
+            )
+            .is_none(),
+        "Conflicting Assets.car output"
     );
     Ok(manifest)
 }
@@ -707,7 +741,7 @@ fn process(args: &Args, report: &mut Report, symbols: bool) -> Result<()> {
     }
     let mut outputs = Outputs::new();
     let manifest = if let Some(dir) = &args.compile {
-        compile(args, &assets, dir, &mut outputs)?
+        compile(args, &assets, dir, &mut outputs, &mut report.warnings)?
     } else {
         None
     };
@@ -876,7 +910,7 @@ impl XCAssetCompiler {
         }
         let mut files = Outputs::new();
         let dir = args.compile.as_deref().unwrap();
-        compile(&args, &assets, dir, &mut files)?;
+        compile(&args, &assets, dir, &mut files, &mut report.warnings)?;
         let info_plist = files
             .remove(Path::new("Info.plist"))
             .context("Missing partial plist")?;

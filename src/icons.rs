@@ -53,6 +53,10 @@ pub struct Icons {
     families: Vec<u16>,
     indices: BTreeMap<u16, u16>,
     sizes: BTreeMap<u16, BTreeSet<(u16, u16)>>,
+    pub has_store_icon: bool,
+    pub flattened: Option<Vec<u8>>,
+    flatten: bool,
+    largest: u32,
     standalone: bool,
     compress: bool,
 }
@@ -94,6 +98,7 @@ impl Icons {
                 .into_iter()
                 .filter_map(|(family, id)| args.device(family).then_some(id))
                 .collect(),
+            flatten: args.flattened_app_icon_path.is_some() && args.app_icon.as_ref() == Some(name),
             standalone: args.standalone_icon_behavior.as_deref() != Some("none"),
             compress: args.compress_pngs || args.optimization.as_deref() == Some("space"),
             ..Default::default()
@@ -301,6 +306,18 @@ impl Icons {
         }
         if t.appearance != 0 {
             return Ok(());
+        }
+        self.has_store_icon |= img.dimensions() == (1024, 1024);
+        if self.flatten && img.width() > self.largest {
+            let mut png = Vec::new();
+            PngEncoder::new(&mut png).write_image(
+                img,
+                img.width(),
+                img.height(),
+                image::ExtendedColorType::Rgba8,
+            )?;
+            self.flattened = Some(png);
+            self.largest = img.width();
         }
         if matches!(t.device, 1 | 2) {
             let names = &mut self.names[t.device as usize - 1];

@@ -241,10 +241,34 @@ impl Catalog {
                 height: h,
                 orientation: 1,
             };
-            let mut data = src.header(sprite.intent as u32, scale, b"BGRA", 1, 1003, None);
+            let gray = sprite.img.pixels().all(|p| p[0] == p[1] && p[1] == p[2]);
+            let (format, space) = if gray { (b" 8AG", 2) } else { (b"BGRA", 1) };
+            let mut data = src.header(
+                sprite.intent as u32 | u32::from(sprite.mirror) << 6,
+                scale,
+                format,
+                space,
+                1003,
+                None,
+            );
             src.sheet_link(&mut data, sprite.x, sprite.y, 12, &key)?;
-            self.add(&sprite.name, Traits { page: 0, ..t }, IMAGE, data);
-            ids.push(self.assets[&sprite.name].1);
+            if let Some([full_w, full_h, x, y]) = sprite.trim {
+                data[204..208].copy_from_slice(&full_w.to_le_bytes());
+                data[208..212].copy_from_slice(&full_h.to_le_bytes());
+                words(&mut data, &[1011, 32, 1011, 0, full_w, full_h, x, y, w, h]);
+                set_length(&mut data, 168, 184)?;
+            }
+            self.add(
+                &sprite.name,
+                Traits {
+                    page: 0,
+                    direction: sprite.direction,
+                    ..t
+                },
+                IMAGE,
+                data,
+            );
+            ids.push((sprite.direction, self.assets[&sprite.name].1));
         }
         let file = format!("ZZZZExplicitlyPackedAsset-{}.0.0-gamut0", t.scale);
         let src = Source {

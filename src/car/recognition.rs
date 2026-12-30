@@ -211,7 +211,7 @@ impl Catalog {
         let data = assets::read(path, file)?;
         let ext = file.rsplit('.').next().unwrap().to_ascii_lowercase();
         let (w, h, orientation, pixels) = match ext.as_str() {
-            "heif" | "heic" => {
+            "heif" | "heic" | "avci" => {
                 traits.heif = true;
                 let (w, h, o) = heif::info(&data)?;
                 (w, h, o, None)

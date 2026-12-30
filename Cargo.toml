@@ -13,6 +13,7 @@ swift = []
 [dependencies]
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"] }
+flate2 = "1.1"
 hayro = "0.10"
 half = "2.7.1"
 heifer = { version = "1.12", default-features = false, features = ["heic"] }
