@@ -197,6 +197,8 @@ fn desktop_catalog_and_icon_round_trip_with_apple_tools() {
             "ours",
             "--app-icon",
             "AppIcon",
+            "--output-partial-info-plist",
+            "ours/partial.plist",
             "Desktop.xcassets",
         ])
         .output()
@@ -228,6 +230,14 @@ fn desktop_catalog_and_icon_round_trip_with_apple_tools() {
     );
     let ours = inspect(root, "ours/Assets.car");
     let apple = inspect(root, "apple/Assets.car");
+    let ours_info = plist::Value::from_file(root.join("ours/partial.plist")).unwrap();
+    let apple_info = plist::Value::from_file(root.join("apple/partial.plist")).unwrap();
+    for key in ["CFBundleIconFile", "CFBundleIconName"] {
+        assert_eq!(
+            ours_info.as_dictionary().unwrap()[key],
+            apple_info.as_dictionary().unwrap()[key]
+        );
+    }
     for field in ["Platform", "PlatformVersion", "StorageVersion"] {
         assert_eq!(ours[0][field], apple[0][field], "{field}");
     }

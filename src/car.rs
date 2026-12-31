@@ -31,7 +31,7 @@ const ATTRS: [u32; 21] = [
 // AppKit/CoreUI uses this order for its baseline key format. Other
 // attributes are included when the selected asset slots require them.
 const MAC_ATTRIBUTES: [u32; 9] = [7, 13, 1, 2, 3, 17, 9, 11, 12];
-const MAC_APPEARANCES: [u16; 6] = [0, 1, 3, 6, 8, 5];
+const MAC_APPEARANCES: [u16; 6] = [0, 1, 3, 6, 8, 9];
 fn appearance_key(id: u16, mac: bool) -> u16 {
     if mac && id != TINTED {
         MAC_APPEARANCES[id as usize]
@@ -468,7 +468,7 @@ impl Catalog {
                 "NSAppearanceNameAccessibilitySystem",
                 "NSAppearanceNameAccessibilityDarkAqua",
                 "NSAppearanceNameAqua",
-                "NSAppearanceNameAccessibilityHighContrastAqua",
+                "NSAppearanceNameAccessibilityAqua",
             ]
         } else {
             [

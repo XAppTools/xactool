@@ -140,10 +140,7 @@ fn desktop_iconset_and_appiconset_preserve_all_icon_representations() {
     assert_eq!(offset, bytes.len());
     let partial = plist::Value::from_file(root.join("partial.plist")).unwrap();
     let partial = partial.as_dictionary().unwrap();
-    assert_eq!(
-        partial["CFBundleIconFile"].as_string(),
-        Some("AppIcon.icns")
-    );
+    assert_eq!(partial["CFBundleIconFile"].as_string(), Some("AppIcon"));
     assert_eq!(partial["CFBundleIconName"].as_string(), Some("AppIcon"));
     assert!(!partial.contains_key("CFBundleIcons"));
     let bytes = fs::read(root.join("out/Assets.car")).unwrap();
@@ -245,6 +242,16 @@ fn desktop_composer_layers_and_fallback_sizes_follow_mac_reference() {
         .map(|(key, _)| key[0])
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(stack_ids, [1, 8, 10].into_iter().collect());
+    for (_, stack) in rows.iter().filter(|(_, r)| le(r, 36) == 1019) {
+        let mut i = 184;
+        while le(stack, i) != 1021 {
+            i += 8 + le(stack, i + 4);
+            assert!(i < 184 + le(stack, 168));
+        }
+        assert_eq!(le(stack, i + 8), 2);
+        assert_eq!(le(stack, i + 44), 3);
+        assert_eq!(le(stack, i + 48), 0.5f32.to_bits() as usize);
+    }
     assert_eq!(rows.iter().filter(|(_, r)| le(r, 36) == 1020).count(), 3);
     let (_, descriptor) = rows
         .iter()
@@ -260,11 +267,23 @@ fn desktop_composer_layers_and_fallback_sizes_follow_mac_reference() {
     let partial = plist::Value::from_file(root.join("partial.plist")).unwrap();
     let partial = partial.as_dictionary().unwrap();
     assert_eq!(partial["CFBundleIconName"].as_string(), Some("AppIcon"));
-    assert_eq!(
-        partial["CFBundleIconFile"].as_string(),
-        Some("AppIcon.icns")
-    );
-    assert!(root.join("out/AppIcon.icns").is_file());
+    assert_eq!(partial["CFBundleIconFile"].as_string(), Some("AppIcon"));
+    let icns = fs::read(root.join("out/AppIcon.icns")).unwrap();
+    let mut offset = 8;
+    let mut checked = false;
+    while offset < icns.len() {
+        let length = be(&icns, offset + 4);
+        if &icns[offset..offset + 4] == b"ic13" {
+            let preview = icon_pixels(b"ic13", &icns[offset + 8..offset + length], 256);
+            assert_eq!(preview.get_pixel(0, 0)[3], 0);
+            assert_eq!(preview.get_pixel(128, 0)[3], 0);
+            assert_eq!(preview.get_pixel(128, 30)[3], 255);
+            assert_eq!(preview.get_pixel(128, 128)[3], 255);
+            checked = true;
+        }
+        offset += length;
+    }
+    assert!(checked);
     let mut invalid = spec;
     invalid["supported-platforms"]["squares"] = json!(["iOS"]);
     fs::write(source.join("icon.json"), invalid.to_string()).unwrap();
@@ -301,7 +320,7 @@ fn desktop_catalog_filters_platform_and_retains_appearance_and_locale() {
     catalog(
         root,
         "Accent.colorset",
-        json!({"colors":[{"idiom":"mac","color":{"reference":"windowBackgroundColor"},"appearances":[{"appearance":"contrast","value":"high"}]},{"idiom":"mac","color":{"color-space":"display-p3","components":{"red":"1.0","green":"0.5","blue":"0.0","alpha":"1.0"}},"appearances":[{"appearance":"luminosity","value":"light"}]}]}),
+        json!({"colors":[{"idiom":"mac","color":{"reference":"windowBackgroundColor"},"appearances":[{"appearance":"contrast","value":"high"}]},{"idiom":"mac","color":{"color-space":"display-p3","components":{"red":"1.0","green":"0.5","blue":"0.0","alpha":"1.0"}},"appearances":[{"appearance":"luminosity","value":"light"}]},{"idiom":"mac","color":{"color-space":"srgb","components":{"red":"0.2","green":"0.3","blue":"0.4","alpha":"1.0"}},"appearances":[{"appearance":"luminosity","value":"light"},{"appearance":"contrast","value":"high"}]}]}),
     );
     let report = tool(root)
         .args([
@@ -329,7 +348,7 @@ fn desktop_catalog_filters_platform_and_retains_appearance_and_locale() {
     assert_eq!(&meta[516..522], b"macosx");
     assert!(vars.contains_key("LOCALIZATIONKEYS"));
     let rows = renditions(&bytes);
-    assert_eq!(rows.len(), 4);
+    assert_eq!(rows.len(), 5);
     let leaf = block(&bytes, be(vars["APPEARANCEKEYS"], 8));
     let names = (0..be(vars["APPEARANCEKEYS"], 16))
         .map(|index| std::str::from_utf8(block(&bytes, be(leaf, 16 + index * 8))).unwrap())
@@ -338,6 +357,7 @@ fn desktop_catalog_filters_platform_and_retains_appearance_and_locale() {
     assert!(names.contains(&"NSAppearanceNameDarkAqua"));
     assert!(names.contains(&"NSAppearanceNameAccessibilitySystem"));
     assert!(names.contains(&"NSAppearanceNameAqua"));
+    assert!(names.contains(&"NSAppearanceNameAccessibilityAqua"));
     let format = vars["KEYFORMAT"];
     let attr = |id| {
         (0..le(format, 8))
@@ -349,6 +369,7 @@ fn desktop_catalog_filters_platform_and_retains_appearance_and_locale() {
     let key_appearance = attr(7);
     let key_scale = attr(12);
     let key_locale = attr(13);
+    assert!(rows.iter().any(|(key, _)| key[key_appearance] == 9));
     let (_, bitmap) = rows
         .iter()
         .find(|(key, row)| key[key_appearance] == 0 && le(row, 36) == 12)

@@ -447,6 +447,7 @@ pub fn render(
     icon: &str,
     appearance: u16,
     car: &mut crate::car::Catalog,
+    mac: bool,
 ) -> Result<RgbaImage> {
     let path = dir.join("Assets");
     let mut spec = source.clone();
@@ -475,6 +476,10 @@ pub fn render(
         .enumerate()
     {
         let mut layers = Vec::new();
+        let desktop_default_shadow = mac && group.get("shadow").is_none();
+        if desktop_default_shadow {
+            group["shadow"] = serde_json::json!({"kind":"neutral","opacity":0.5});
+        }
         let hidden = group["hidden"] == true;
         if hidden {
             // Preserve the group and its child links across appearances.
@@ -570,7 +575,11 @@ pub fn render(
                 }
             }
             let image = RgbaImage::from_raw(1024, 1024, shade.take()).unwrap();
-            let blurred = image::imageops::blur(&image, 12.);
+            let blurred = if desktop_default_shadow {
+                image::imageops::fast_blur(&image, 12.)
+            } else {
+                image::imageops::blur(&image, 12.)
+            };
             let mut shade = Pixmap::new(1024, 1024).unwrap();
             shade.data_mut()[16 * 4096..].copy_from_slice(&blurred.as_raw()[..1008 * 4096]);
             draw(

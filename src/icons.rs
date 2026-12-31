@@ -125,7 +125,15 @@ impl Icons {
                 if appearance != 0 && !crate::composer::specialized(&spec, mode) {
                     continue;
                 }
-                let img = crate::composer::render(&asset.path, &spec, mode, name, appearance, car)?;
+                let img = crate::composer::render(
+                    &asset.path,
+                    &spec,
+                    mode,
+                    name,
+                    appearance,
+                    car,
+                    false,
+                )?;
                 out.master(car, name, args, &img, appearance)?;
                 out.emit(
                     car,
