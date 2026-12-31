@@ -95,9 +95,7 @@ fn composer_master(asset: &Asset, car: &mut Catalog) -> Result<Representation> {
     let artwork = composer::render(&asset.path, &spec, "light", &asset.name, 0, car, true)?;
     let raster = desktop_preview(&artwork);
     for (mode, appearance) in [("dark", 1), ("tinted", crate::car::TINTED)] {
-        if composer::specialized(&spec, mode) {
-            composer::render(&asset.path, &spec, mode, &asset.name, appearance, car, true)?;
-        }
+        composer::render(&asset.path, &spec, mode, &asset.name, appearance, car, true)?;
     }
     Ok(Representation {
         filename: format!("{}-1024x1024.png", asset.name),
@@ -163,10 +161,8 @@ pub fn compile(
         standalone || catalog_icon,
         "A standalone iconset requires ICNS output"
     );
-    ensure!(
-        args.flattened_app_icon_path.is_none(),
-        "Flattened desktop icon output is unsupported"
-    );
+    // macOS actool accepts --flattened-app-icon-path with a primary icon,
+    // but emits only the normal ICNS and CAR resources.
     let mut images: BTreeMap<_, (u8, Representation)> = BTreeMap::new();
     let mut master = if composer_icon {
         Some(composer_master(asset, car)?)

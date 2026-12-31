@@ -150,6 +150,7 @@ impl Catalog {
         colors: [[f32; 4]; 2],
         axis: [f32; 4],
         automatic: bool,
+        gray: bool,
     ) -> Result<Link> {
         let t = Traits {
             scale: 1,
@@ -164,8 +165,11 @@ impl Catalog {
             } else {
                 format!("{name}-{i}")
             };
-            let color =
-                json!({"color-space":"srgb","components":{"red":r,"green":g,"blue":b,"alpha":a}});
+            let color = if gray {
+                json!({"color-space":"gray-gamma-22","components":{"white":r,"alpha":a}})
+            } else {
+                json!({"color-space":"srgb","components":{"red":r,"green":g,"blue":b,"alpha":a}})
+            };
             self.add(
                 &color_name,
                 t,

@@ -452,6 +452,9 @@ pub fn render(
     let path = dir.join("Assets");
     let mut spec = source.clone();
     resolve(&mut spec, mode)?;
+    if mac && mode == "dark" && !specialized(&source["fill-specializations"], "dark") {
+        spec["fill"] = Value::from("system-dark");
+    }
     let mut canvas = Pixmap::new(1024, 1024).unwrap();
     let mut groups = Vec::new();
     let appearance = if appearance == 0 { 4 } else { appearance };
@@ -461,6 +464,7 @@ pub fn render(
             bg.colors,
             bg.axis,
             bg.automatic,
+            mac && spec["fill"] == "system-dark",
         )?);
     }
     let svg_space = if spec["color-space-for-untagged-svg-colors"] == "display-p3" {

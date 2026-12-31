@@ -337,6 +337,7 @@ pub fn generate(args: &Args, assets: &[Asset], outputs: &mut Outputs) -> Result<
         "#import <Foundation/Foundation.h>\n\n#if __has_attribute(swift_private)\n#define AC_SWIFT_PRIVATE __attribute__((swift_private))\n#else\n#define AC_SWIFT_PRIVATE\n#endif\n\n",
     );
     let mut index = json!({"symbols":[]});
+    let mut symbol_rows = vec![];
     for (j, (kind, prefix)) in [("color", "ACColorName"), ("image", "ACImageName")]
         .into_iter()
         .enumerate()
@@ -388,7 +389,11 @@ pub fn generate(args: &Args, assets: &[Asset], outputs: &mut Outputs) -> Result<
                     if !objc.is_empty() {
                         row["objcSymbol"] = json!(format!("{prefix}{objc}"));
                     }
-                    rows.push(row);
+                    if args.mac() && matches!(asset.kind, Kind::Symbol) {
+                        symbol_rows.push(row);
+                    } else {
+                        rows.push(row);
+                    }
                 }
             }
             let id = format!("{prefix}{}", symbol(&asset.name, Style::Objc));
@@ -407,6 +412,7 @@ pub fn generate(args: &Args, assets: &[Asset], outputs: &mut Outputs) -> Result<
         trees[j].resolve(kind);
         index[format!("{kind}s")] = json!(rows);
     }
+    index["symbols"] = json!(symbol_rows);
     header.push_str("#undef AC_SWIFT_PRIVATE\n");
     if let Some(path) = &args.generate_objc_asset_symbols {
         outputs.insert(path.clone(), header.into_bytes());

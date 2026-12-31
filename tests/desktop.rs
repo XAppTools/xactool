@@ -226,7 +226,13 @@ fn desktop_composer_layers_and_fallback_sizes_follow_mac_reference() {
     });
     fs::write(source.join("icon.json"), spec.to_string()).unwrap();
     let report = tool(root)
-        .args(["--app-icon", "AppIcon", "AppIcon.icon"])
+        .args([
+            "--app-icon",
+            "AppIcon",
+            "--flattened-app-icon-path",
+            "preview.png",
+            "AppIcon.icon",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -234,6 +240,7 @@ fn desktop_composer_layers_and_fallback_sizes_follow_mac_reference() {
         "{}",
         String::from_utf8_lossy(&report.stdout)
     );
+    assert!(!root.join("preview.png").exists());
     let bytes = fs::read(root.join("out/Assets.car")).unwrap();
     let rows = renditions(&bytes);
     let stack_ids = rows
@@ -284,6 +291,42 @@ fn desktop_composer_layers_and_fallback_sizes_follow_mac_reference() {
         offset += length;
     }
     assert!(checked);
+    let mut implicit = spec.clone();
+    implicit["fill-specializations"] = json!([{"value":{"solid":"srgb:1,1,1,1"}}]);
+    fs::write(source.join("icon.json"), implicit.to_string()).unwrap();
+    let report = tool(root)
+        .args(["--app-icon", "AppIcon", "AppIcon.icon"])
+        .output()
+        .unwrap();
+    assert!(
+        report.status.success(),
+        "{}",
+        String::from_utf8_lossy(&report.stdout)
+    );
+    let bytes = fs::read(root.join("out/Assets.car")).unwrap();
+    let rows = renditions(&bytes);
+    let stack_ids = rows
+        .iter()
+        .filter(|(_, r)| le(r, 36) == 1019)
+        .map(|(key, _)| key[0])
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(stack_ids, [1, 8, 10].into_iter().collect());
+    assert_eq!(rows.iter().filter(|(_, r)| le(r, 36) == 1020).count(), 3);
+    assert_eq!(rows.iter().filter(|(_, r)| le(r, 36) == 1021).count(), 1);
+    let mut dark_stops = rows
+        .iter()
+        .filter(|(_, r)| le(r, 36) == 1009)
+        .filter_map(|(_, r)| {
+            let payload = &r[184 + le(r, 168)..];
+            assert_eq!(&payload[..4], b"RLOC");
+            (le(payload, 8) == 2).then(|| {
+                assert_eq!(le(payload, 12), 2);
+                f64::from_le_bytes(payload[16..24].try_into().unwrap())
+            })
+        })
+        .collect::<Vec<_>>();
+    dark_stops.sort_by(f64::total_cmp);
+    assert_eq!(dark_stops, [f64::from(0.078f32), f64::from(0.192f32)]);
     let mut invalid = spec;
     invalid["supported-platforms"]["squares"] = json!(["iOS"]);
     fs::write(source.join("icon.json"), invalid.to_string()).unwrap();
@@ -428,7 +471,14 @@ fn desktop_vector_and_symbol_sets_use_desktop_variants() {
         json!({"data":[{"filename":"data.txt","idiom":"mac"}]}),
     );
     fs::write(data.join("data.txt"), b"desktop data").unwrap();
-    let report = tool(root).arg("Assets.xcassets").output().unwrap();
+    let report = tool(root)
+        .args([
+            "--generate-asset-symbol-index",
+            "symbols.plist",
+            "Assets.xcassets",
+        ])
+        .output()
+        .unwrap();
     assert!(
         report.status.success(),
         "{}",
@@ -457,6 +507,20 @@ fn desktop_vector_and_symbol_sets_use_desktop_variants() {
     assert!(
         rows.iter()
             .any(|(_, value)| value.windows(12).any(|window| window == b"desktop data"))
+    );
+    let index = plist::Value::from_file(root.join("symbols.plist")).unwrap();
+    let index = index.as_dictionary().unwrap();
+    let symbols = index["symbols"].as_array().unwrap();
+    assert_eq!(symbols.len(), 1);
+    assert_eq!(
+        symbols[0].as_dictionary().unwrap()["relativePath"].as_string(),
+        Some("./Mark.symbolset")
+    );
+    let images = index["images"].as_array().unwrap();
+    assert_eq!(images.len(), 1);
+    assert_eq!(
+        images[0].as_dictionary().unwrap()["relativePath"].as_string(),
+        Some("./Vector.imageset")
     );
 }
 
@@ -664,6 +728,224 @@ fn desktop_explicit_texture_formats_and_standalone_mipmap() {
         if format == 30 {
             assert_eq!(&v[start + 16..], [255u8, 127].repeat(64));
         }
+    }
+}
+
+#[test]
+fn desktop_generated_mips_follow_apple_filter_and_supplied_level() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let texture = catalog(
+        root,
+        "Map.textureset",
+        json!({
+            "textures":[{"filename":"Map.mipmapset","idiom":"mac"}],
+            "properties":{"interpretation":"data","origin":"top-left"}
+        }),
+    );
+    let mip = texture.join("Map.mipmapset");
+    fs::create_dir(&mip).unwrap();
+    fs::write(
+        mip.join("Contents.json"),
+        json!({"levels":[
+        {"filename":"base.png","mipmap-level":"base"},
+        {"filename":"small.png","mipmap-level":"mipmap-level-1"}
+    ],"properties":{"level-mode":"all"}})
+        .to_string(),
+    )
+    .unwrap();
+    for (name, size, seed) in [("base.png", 16, 0), ("small.png", 8, 7)] {
+        image::RgbaImage::from_fn(size, size, |x, y| {
+            image::Rgba([
+                ((x * 17 + seed * 31) % 256) as u8,
+                ((y * 23 + seed * 11) % 256) as u8,
+                ((x * 7 + y * 5 + seed * 19) % 256) as u8,
+                255,
+            ])
+        })
+        .save(mip.join(name))
+        .unwrap();
+    }
+    let output = tool(root).arg("Assets.xcassets").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let car = fs::read(root.join("out/Assets.car")).unwrap();
+    let rows = renditions(&car);
+    // Samples from actual Apple actool on these original fixture inputs.
+    // The later levels are each generated from the supplied 8x8 mip.
+    for (width, expected) in [
+        (
+            4,
+            b"\xF9\xE3\xA9\xFF\x84\xE3\xB7\xFF\x0D\xE3\xC5\xFF\x52\xE3\xD3\xFF".as_slice(),
+        ),
+        (2, b"\xAF\xCF\xAB\xFF\x2B\xCF\xC9\xFF".as_slice()),
+        (1, b"\x75\x9E\xAF\xFF".as_slice()),
+    ] {
+        let (_, v) = rows
+            .iter()
+            .find(|(_, v)| le(v, 36) == 1008 && le(v, 12) == width)
+            .unwrap();
+        let start = 184 + le(v, 168);
+        assert_eq!(&v[start + 16..start + 16 + expected.len()], expected);
+    }
+}
+
+#[test]
+fn desktop_color_texture_alpha_and_mips_use_linear_light() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for (name, interpretation) in [
+        ("Premultiplied", "colors"),
+        ("Straight", "non-premultiplied-colors"),
+    ] {
+        let texture = catalog(
+            root,
+            &format!("{name}.textureset"),
+            json!({"textures":[{"filename":"Map.mipmapset","idiom":"mac"}],"properties":{"interpretation":interpretation,"origin":"bottom-left"}}),
+        );
+        let mip = texture.join("Map.mipmapset");
+        fs::create_dir(&mip).unwrap();
+        fs::write(mip.join("Contents.json"),json!({"levels":[{"filename":"base.png","mipmap-level":"base"}],"properties":{"level-mode":"all"}}).to_string()).unwrap();
+        image::RgbaImage::from_fn(16, 16, |x, y| {
+            image::Rgba([
+                ((x * 37 + y * 17) % 256) as u8,
+                ((x * 5 + y * 47) % 256) as u8,
+                (255 * ((x / 3 + y / 2) % 2)) as u8,
+                ((x * 21 + y * 13) % 256) as u8,
+            ])
+        })
+        .save(mip.join("base.png"))
+        .unwrap();
+    }
+    let output = tool(root).arg("Assets.xcassets").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let car = fs::read(root.join("out/Assets.car")).unwrap();
+    let rows = renditions(&car);
+    // Samples measured in original Apple actool color fixtures. Remaining
+    // ICC conversion and quantization differences are at most one byte here.
+    let expected = [
+        (
+            "Premultiplied",
+            [
+                [0, 0, 0, 0, 5, 0, 0, 80],
+                [25, 3, 0, 71, 25, 20, 97, 132],
+                [65, 57, 88, 116, 116, 105, 138, 197],
+                [105, 102, 134, 186, 89, 92, 135, 181],
+                [106, 107, 138, 187, 0, 0, 0, 0],
+            ],
+        ),
+        (
+            "Straight",
+            [
+                [0, 0, 0, 0, 37, 4, 0, 80],
+                [46, 26, 0, 71, 86, 41, 186, 132],
+                [114, 116, 181, 116, 159, 124, 189, 197],
+                [145, 136, 184, 186, 146, 141, 188, 181],
+                [148, 150, 187, 187, 0, 0, 0, 0],
+            ],
+        ),
+    ];
+    let format = variables(&car)["KEYFORMAT"];
+    let id = 2
+        * (0..le(format, 8))
+            .find(|&i| le(format, 12 + 4 * i) == 17)
+            .unwrap();
+    for (name, samples) in expected {
+        let (descriptor_key, _) = rows
+            .iter()
+            .find(|(_, v)| {
+                le(v, 36) == 1007 && v[40..].split(|b| *b == 0).next() == Some(name.as_bytes())
+            })
+            .unwrap();
+        for (index, expected) in samples.into_iter().enumerate() {
+            let width = 16 >> index;
+            let (_, v) = rows
+                .iter()
+                .find(|(k, v)| {
+                    le(v, 36) == 1008
+                        && le(v, 12) == width
+                        && k[id..id + 2] == descriptor_key[id..id + 2]
+                })
+                .unwrap();
+            let start = 184 + le(v, 168) + 16;
+            let count = if width == 1 { 4 } else { 8 };
+            for (&actual, &expected) in v[start..start + count].iter().zip(&expected[..count]) {
+                assert!(
+                    actual.abs_diff(expected) <= 1,
+                    "{name} level {index}: {actual} != {expected}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn desktop_metal_quantization_follows_pixel_format() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for (name, interpretation, format) in [
+        ("LinearColor", "colors", "rgba-8-unorm"),
+        ("SrgbData", "data", "rgba-8-unorm-sRGB"),
+        ("R8Color", "colors", "r-8-unorm"),
+    ] {
+        let texture = catalog(
+            root,
+            &format!("{name}.textureset"),
+            json!({"textures":[{"filename":"Map.mipmapset","idiom":"mac","pixel-format":format}],"properties":{"interpretation":interpretation,"origin":"bottom-left"}}),
+        );
+        let mip = texture.join("Map.mipmapset");
+        fs::create_dir(&mip).unwrap();
+        fs::write(mip.join("Contents.json"),json!({"levels":[{"filename":"base.png","mipmap-level":"base"}],"properties":{"level-mode":"all"}}).to_string()).unwrap();
+        let size = if name == "R8Color" { 8 } else { 16 };
+        image::RgbaImage::from_fn(size, size, |x, y| {
+            image::Rgba([
+                ((x * 37 + y * 17) % 256) as u8,
+                ((x * 5 + y * 47) % 256) as u8,
+                (255 * ((x / 3 + y / 2) % 2)) as u8,
+                ((x * 21 + y * 13) % 256) as u8,
+            ])
+        })
+        .save(mip.join("base.png"))
+        .unwrap();
+    }
+    let output = tool(root).arg("Assets.xcassets").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let car = fs::read(root.join("out/Assets.car")).unwrap();
+    let rows = renditions(&car);
+    let format = variables(&car)["KEYFORMAT"];
+    let id = 2
+        * (0..le(format, 8))
+            .find(|&i| le(format, 12 + 4 * i) == 17)
+            .unwrap();
+    // Apple 26.6 and 27.1 produced these same raw samples.
+    for (name, width, expected) in [
+        (
+            "LinearColor",
+            16,
+            b"\x00\x00\x00\x00\x00\x00\x00\x15\x03\x00\x00\x2A".as_slice(),
+        ),
+        (
+            "SrgbData",
+            8,
+            b"\x1D\x17\x00\x10\x5C\x22\x7D\x3A".as_slice(),
+        ),
+        ("R8Color", 8, b"\x00\x00\x02\x0A\x18\x32\x5C\x00".as_slice()),
+    ] {
+        let (descriptor_key, _) = rows
+            .iter()
+            .find(|(_, v)| {
+                le(v, 36) == 1007 && v[40..].split(|b| *b == 0).next() == Some(name.as_bytes())
+            })
+            .unwrap();
+        let (_, v) = rows
+            .iter()
+            .find(|(k, v)| {
+                le(v, 36) == 1008
+                    && le(v, 12) == width
+                    && k[id..id + 2] == descriptor_key[id..id + 2]
+            })
+            .unwrap();
+        let start = 184 + le(v, 168) + 16;
+        assert_eq!(&v[start..start + expected.len()], expected);
     }
 }
 

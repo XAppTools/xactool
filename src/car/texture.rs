@@ -13,6 +13,143 @@ enum Level {
     Byte(RgbaImage),
     Float(image::Rgba32FImage),
 }
+
+type Axis = Vec<Vec<(usize, f64)>>;
+
+fn desktop_weights(
+    input: usize,
+    output: usize,
+    p: usize,
+    mut visit: impl FnMut(usize, f64),
+) -> f64 {
+    if input == output {
+        visit(p, 1.);
+        return 1.;
+    }
+    // The Apple desktop captures match a five-lobe Lanczos filter with
+    // clamped edges, sampling the center of each destination pixel.
+    let scale = input as f64 / output as f64;
+    let radius = 5. * scale;
+    let sinc = |x: f64| {
+        if x == 0. {
+            1.
+        } else {
+            let p = std::f64::consts::PI * x;
+            p.sin() / p
+        }
+    };
+    let center = (p as f64 + 0.5) * scale - 0.5;
+    let mut previous = 0;
+    let mut total = 0.;
+    let mut sum = 0.;
+    for i in (center - radius).ceil() as isize..=(center + radius).floor() as isize {
+        let distance = (i as f64 - center) / scale;
+        let weight = sinc(distance) * sinc(distance / 5.);
+        let sample = i.clamp(0, input as isize - 1) as usize;
+        if sample != previous {
+            if total != 0. {
+                visit(previous, total);
+            }
+            previous = sample;
+            total = 0.;
+        }
+        total += weight;
+        sum += weight;
+    }
+    if total != 0. {
+        visit(previous, total);
+    }
+    sum
+}
+
+fn desktop_axis(input: usize, output: usize) -> Axis {
+    (0..output)
+        .map(|p| {
+            let mut weights = Vec::new();
+            let sum = desktop_weights(input, output, p, |sample, weight| {
+                weights.push((sample, weight))
+            });
+            for (_, weight) in &mut weights {
+                *weight /= sum;
+            }
+            weights
+        })
+        .collect()
+}
+
+fn srgb_decode(value: f64) -> f64 {
+    if value.abs() <= 0.04045 {
+        value / 12.92
+    } else {
+        value.signum() * ((value.abs() + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn srgb_encode(value: f64) -> f64 {
+    if value.abs() <= 0.0031308 {
+        12.92 * value
+    } else {
+        value.signum() * (1.055 * value.abs().powf(1. / 2.4) - 0.055)
+    }
+}
+
+fn desktop_channel(
+    input: (usize, usize),
+    output: (usize, usize),
+    transpose: bool,
+    horizontal: &Axis,
+    intermediate: &mut [f32],
+    read: impl Fn(usize) -> f64,
+    mut write: impl FnMut(usize, f64),
+) {
+    if input == output {
+        for i in 0..input.0 * input.1 {
+            write(i, read(i));
+        }
+        return;
+    }
+    let width = horizontal.len();
+    let (source_height, destination_height) = if transpose {
+        (input.0, output.0)
+    } else {
+        (input.1, output.1)
+    };
+    let index = |x: usize, y: usize, row_width: usize| {
+        if transpose {
+            x * row_width + y
+        } else {
+            y * row_width + x
+        }
+    };
+    // Reuse a single monochrome intermediate for each channel instead of
+    // allocating a full floating RGBA image at the input dimensions. Cache
+    // coefficients on the smaller axis and stream the other axis, even for
+    // extremely narrow textures with an unusually large other dimension.
+    for (y, row) in intermediate.chunks_exact_mut(width).enumerate() {
+        for (destination, weights) in row.iter_mut().zip(horizontal) {
+            *destination = weights
+                .iter()
+                .map(|&(x, weight)| read(index(x, y, input.0)) * weight)
+                .sum::<f64>() as f32;
+        }
+    }
+    let mut row = vec![0f64; width];
+    for y in 0..destination_height {
+        row.fill(0.);
+        let sum = desktop_weights(source_height, destination_height, y, |iy, weight| {
+            for (value, &sample) in row
+                .iter_mut()
+                .zip(&intermediate[iy * width..(iy + 1) * width])
+            {
+                *value += f64::from(sample) * weight;
+            }
+        });
+        for (x, value) in row.iter().enumerate() {
+            write(index(x, y, output.0), value / sum);
+        }
+    }
+}
+
 impl Level {
     fn dimensions(&self) -> (u32, u32) {
         match self {
@@ -33,7 +170,104 @@ impl Level {
             Self::Float(p) => Self::Float(resize(p, w, h, FilterType::Triangle)),
         }
     }
-    fn read(raw: &[u8], float: bool, interpretation: u32, flip: bool) -> Result<Self> {
+
+    fn desktop_level(&self, w: u32, h: u32, interpretation: u32, format: u32) -> Self {
+        let (input_w, input_h) = self.dimensions();
+        let input = (input_w as usize, input_h as usize);
+        let output = (w as usize, h as usize);
+        let transpose = (h, input_h) < (w, input_w);
+        let horizontal = if transpose {
+            desktop_axis(input.1, output.1)
+        } else {
+            desktop_axis(input.0, output.0)
+        };
+        let source_height = if transpose { input.0 } else { input.1 };
+        let mut intermediate = if (input_w, input_h) == (w, h) {
+            Vec::new()
+        } else {
+            vec![0f32; horizontal.len() * source_height]
+        };
+        let colors = interpretation != 0;
+        let premultiplied = interpretation == 2;
+        let srgb = matches!(format, 71 | 186 | 194 | 555);
+        let truncate = srgb || (colors && matches!(format, 10 | 30));
+        match self {
+            Self::Byte(image) => {
+                let linear: [f64; 256] =
+                    std::array::from_fn(|value| srgb_decode(value as f64 / 255.));
+                let mut out = RgbaImage::new(w, h);
+                for channel in 0..4 {
+                    desktop_channel(
+                        input,
+                        output,
+                        transpose,
+                        &horizontal,
+                        &mut intermediate,
+                        |p| {
+                            let value = image.as_raw()[4 * p + channel];
+                            if !colors {
+                                return f64::from(value);
+                            }
+                            let alpha = f64::from(image.as_raw()[4 * p + 3]) / 255.;
+                            if channel == 3 {
+                                alpha
+                            } else {
+                                linear[value as usize] * if premultiplied { alpha } else { 1. }
+                            }
+                        },
+                        |p, value| {
+                            let value = if colors {
+                                // CoreUI filters straight alpha and linear-light
+                                // color, premultiplies in linear space for color
+                                // textures, and applies the output transfer to
+                                // all four color components before quantization.
+                                let value = if srgb { srgb_encode(value) } else { value };
+                                255. * value
+                            } else {
+                                value
+                            };
+                            let value = if truncate {
+                                (value + 1e-10).floor()
+                            } else {
+                                value.round()
+                            };
+                            out.as_mut()[4 * p + channel] = value.clamp(0., 255.) as u8;
+                        },
+                    );
+                }
+                Self::Byte(out)
+            }
+            Self::Float(image) => {
+                let mut out = image::Rgba32FImage::new(w, h);
+                for channel in 0..4 {
+                    desktop_channel(
+                        input,
+                        output,
+                        transpose,
+                        &horizontal,
+                        &mut intermediate,
+                        |p| {
+                            let value = f64::from(image.as_raw()[4 * p + channel]);
+                            if !colors || channel == 3 {
+                                return value;
+                            }
+                            let alpha = f64::from(image.as_raw()[4 * p + 3]);
+                            srgb_decode(value) * if premultiplied { alpha } else { 1. }
+                        },
+                        |p, value| {
+                            out.as_mut()[4 * p + channel] = if colors && srgb {
+                                srgb_encode(value)
+                            } else {
+                                value
+                            } as f32;
+                        },
+                    );
+                }
+                Self::Float(out)
+            }
+        }
+    }
+    fn read(raw: &[u8], float: bool, interpretation: u32, flip: bool, mac: bool) -> Result<Self> {
         use image::imageops::flip_vertical_in_place;
         use std::io::Cursor;
         let colors = interpretation != 0;
@@ -86,7 +320,7 @@ impl Level {
             if flip {
                 flip_vertical_in_place(&mut pixels);
             }
-            if interpretation == 2 {
+            if interpretation == 2 && !mac {
                 for pixel in pixels.pixels_mut() {
                     let a = pixel[3];
                     for c in &mut pixel.0[..3] {
@@ -100,7 +334,7 @@ impl Level {
             if flip {
                 flip_vertical_in_place(&mut pixels);
             }
-            if interpretation == 2 {
+            if interpretation == 2 && !mac {
                 for pixel in pixels.pixels_mut() {
                     let a = u16::from(pixel[3]);
                     for c in &mut pixel.0[..3] {
@@ -172,6 +406,7 @@ impl Catalog {
                     matches!(explicit, Some(25 | 65 | 115 | 555)),
                     interpretation,
                     flip,
+                    mac,
                 )
                 .with_context(|| file.to_owned())
             };
@@ -323,17 +558,43 @@ impl Catalog {
                 let (width, height) = ((w >> index).max(1), (h >> index).max(1));
                 if index > 0 {
                     for ((image, files), folder) in images.iter_mut().zip(&levels).zip(folders) {
-                        *image = if let Some(file) = files.get(&index) {
-                            read(folder, file)?
-                        } else {
-                            image.smaller(width, height)
-                        };
-                        ensure!(
-                            image.dimensions() == (width, height),
-                            "Expected mipmap level {index} to be {width}x{height}"
-                        );
+                        if let Some(file) = files.get(&index) {
+                            *image = read(folder, file)?;
+                            ensure!(
+                                image.dimensions() == (width, height),
+                                "Expected mipmap level {index} to be {width}x{height}"
+                            );
+                        } else if !mac {
+                            *image = image.smaller(width, height);
+                        }
                     }
                 }
+                // Desktop generation starts from the nearest supplied mip,
+                // avoiding accumulated resampling and quantization errors.
+                // Keep its original straight source values for later levels.
+                let generated = mac.then(|| {
+                    let format = format_for(0);
+                    images
+                        .iter()
+                        .map(|image| {
+                            if interpretation != 0 || image.dimensions() != (width, height) {
+                                Some(image.desktop_level(width, height, interpretation, format))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                });
+                let current = images
+                    .iter()
+                    .enumerate()
+                    .map(|(i, image)| {
+                        generated
+                            .as_ref()
+                            .and_then(|levels| levels[i].as_ref())
+                            .unwrap_or(image)
+                    })
+                    .collect::<Vec<_>>();
                 let file = if mac {
                     levels[0].range(..=index).next_back().unwrap().1
                 } else {
@@ -357,11 +618,11 @@ impl Catalog {
                         if let Some((_, data)) = cached.take_if(|(f, _)| *f == format) {
                             data
                         } else {
-                            self.level(&source, &images, format)?
+                            self.level(&source, &current, format)?
                         }
                     } else {
                         if cached.as_ref().is_none_or(|(f, _)| *f != format) {
-                            cached = Some((format, self.level(&source, &images, format)?));
+                            cached = Some((format, self.level(&source, &current, format)?));
                         }
                         cached.as_ref().unwrap().1.clone()
                     };
@@ -372,7 +633,7 @@ impl Catalog {
         Ok(())
     }
 
-    fn level(&mut self, source: &Source, images: &[Level], format: u32) -> Result<Vec<u8>> {
+    fn level(&mut self, source: &Source, images: &[&Level], format: u32) -> Result<Vec<u8>> {
         let mut out = source.header(0, 100, b"BGRA", 0, 1008, None);
         // CSI stores N+1 offsets relative to the end of the resource list.
         let count = images.len();
