@@ -219,7 +219,7 @@ fn swift(args: &Args, trees: &[Node; 2], warnings: bool) -> Result<String> {
         .as_deref()
         .and_then(|target| target.split('.').next())
         .and_then(|major| major.parse::<u32>().ok())
-        .is_some_and(|major| major < 17);
+        .is_some_and(|major| major < if args.mac() { 14 } else { 17 });
     let backwards = match args
         .generate_asset_symbol_backwards_deployment_support
         .as_deref()

@@ -1,7 +1,7 @@
 import Foundation
 import CXActool
 
-public enum TargetDevice: String, Sendable { case iphone, ipad }
+public enum TargetDevice: String, Sendable { case iphone, ipad, mac }
 
 public protocol SVGRasterizer: Sendable {
     /// Return premultiplied BGRA, top to bottom, without row padding.

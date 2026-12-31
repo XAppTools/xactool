@@ -1914,3 +1914,320 @@ fn lossless_space_palette() {
         assert_eq!(row, &expected[..1204]);
     }
 }
+
+#[test]
+fn shared_sheet_links_preserve_pixels_dark_keys_and_cache() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for (name, rgba) in [("A", [201u8, 100, 10, 128]), ("B", [10, 100, 201, 128])] {
+        let dir = set(
+            root,
+            &format!("A.xcassets/{name}.imageset"),
+            json!({"images":[{"filename":"p.png","appearances":[{"appearance":"luminosity","value":"dark"}],"scale":"2x"}]}),
+        );
+        image::RgbaImage::from_pixel(3, 2, image::Rgba(rgba))
+            .save(dir.join("p.png"))
+            .unwrap();
+    }
+    let mut previous = None;
+    for incremental in ["NO", "YES", "YES"] {
+        let result = tool(root)
+            .args([
+                "--target-device",
+                "iphone",
+                "--target-device",
+                "ipad",
+                "--enable-incremental-distill",
+                incremental,
+                "--compile",
+                "out",
+                "A.xcassets",
+            ])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let bytes = fs::read(root.join("out/Assets.car")).unwrap();
+        let rows = renditions(&bytes);
+        assert_eq!(rows.len(), 3);
+        let page = rows.iter().find(|(_, v)| le(v, 36) == 1004).unwrap().1;
+        let decoded = pixels(page);
+        let stride = (le(page, 12) * 4).next_multiple_of(32);
+        let mut colors = Vec::new();
+        for (_, v) in rows.iter().filter(|(_, v)| le(v, 36) == 1003) {
+            let at = v.windows(4).position(|s| s == b"KLNI").unwrap();
+            let (x, y) = (le(v, at + 8), le(v, at + 12));
+            assert_eq!(
+                &v[at + 30..at + 50],
+                &[
+                    1, 0, 9, 0, 2, 0, 181, 0, 12, 0, 2, 0, 7, 0, 1, 0, 0, 0, 0, 0
+                ]
+            );
+            let offset = (le(page, 16) - y - 2) * stride + 4 * x;
+            assert_eq!(decoded[offset - 4..offset], decoded[offset..offset + 4]);
+            colors.push(decoded[offset..offset + 4].to_vec());
+        }
+        colors.sort();
+        assert_eq!(colors, [vec![5, 50, 101, 128], vec![101, 50, 5, 128]]);
+        if let Some(old) = previous {
+            assert_eq!(bytes, old);
+        }
+        previous = Some(bytes);
+    }
+}
+
+#[test]
+fn device_icons_round_trip_cgbi_and_skip_wrong_slots() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let dir = set(
+        root,
+        "A.xcassets/Main.appiconset",
+        json!({"images":[
+        {"filename":"a.png","scale":"2x","idiom":"iphone","size":"60x60"},
+        {"filename":"a.png","scale":"3x","idiom":"iphone","size":"60x60"}]}),
+    );
+    let image =
+        image::RgbaImage::from_fn(120, 120, |x, y| image::Rgba([x as u8, y as u8, 181, 255]));
+    image.save(dir.join("a.png")).unwrap();
+    let result = tool(root)
+        .args([
+            "--app-icon",
+            "Main",
+            "--compress-pngs",
+            "--flattened-app-icon-path",
+            "flat.png",
+            "--compile",
+            "out",
+            "A.xcassets",
+        ])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        image::open(root.join("flat.png")).unwrap().into_rgba8(),
+        image
+    );
+    assert!(!root.join("out/Main60x60@3x.png").exists());
+    let bytes = fs::read(root.join("out/Main60x60@2x.png")).unwrap();
+    assert_eq!(&bytes[12..20], b"CgBI\x50\0\x20\x06");
+    let index = bytes.windows(4).position(|w| w == b"iDOT").unwrap();
+    let second = be(&bytes, index + 28);
+    assert_eq!(&bytes[index + second..index + second + 4], b"IDAT");
+    let dir = set(
+        root,
+        "B.xcassets/P.imageset",
+        json!({"images":[{"filename":"p.png","scale":"1x"}]}),
+    );
+    fs::write(dir.join("p.png"), bytes).unwrap();
+    let result = tool(root)
+        .args(["--compile", "check", "B.xcassets"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let bytes = fs::read(root.join("check/Assets.car")).unwrap();
+    let raw = pixels(renditions(&bytes)[0].1);
+    for (x, y, p) in image.enumerate_pixels() {
+        let offset = (y * 120 + x) as usize * 4;
+        assert_eq!(&raw[offset..offset + 4], &[p[2], p[1], p[0], 255]);
+    }
+}
+
+#[test]
+fn wide_color_and_float_texture_preserve_extended_samples() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let dir = set(
+        root,
+        "A.xcassets/Red.imageset",
+        json!({"properties":{"color-space":"display-p3"},"images":[{"filename":"p.png"}]}),
+    );
+    image::RgbImage::from_pixel(2, 2, image::Rgb([255, 0, 0]))
+        .save(dir.join("p.png"))
+        .unwrap();
+    let dir = set(
+        root,
+        "A.xcassets/Height.textureset",
+        json!({"textures":[{"filename":"Mip.mipmapset","pixel-format":"r-16-float"}],"properties":{"interpretation":"data"}}),
+    );
+    let mip = set(
+        &dir,
+        "Mip.mipmapset",
+        json!({"levels":[{"filename":"base.png","mipmap-level":"base"}],"properties":{"level-mode":"none"}}),
+    );
+    image::ImageBuffer::from_pixel(2, 2, image::Rgba([25701u16, 0, 0, 65535]))
+        .save(mip.join("base.png"))
+        .unwrap();
+    let result = tool(root)
+        .args(["--compile", "out", "A.xcassets"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let bytes = fs::read(root.join("out/Assets.car")).unwrap();
+    let rows = renditions(&bytes);
+    let wide = rows.iter().find(|(_, v)| &v[24..28] == b"WBGR").unwrap().1;
+    let mut raw = Vec::new();
+    lzfse_rust::decode_bytes(&wide[200 + le(wide, 168)..], &mut raw).unwrap();
+    assert_eq!(raw.len(), 64);
+    assert!(half::f16::from_le_bytes([raw[0], raw[1]]).to_f32() > 1.);
+    assert!(half::f16::from_le_bytes([raw[2], raw[3]]).to_f32() < 0.);
+    let level = rows.iter().find(|(_, v)| le(v, 36) == 1008).unwrap().1;
+    let sample = half::f16::from_f32(25701. / 65535.).to_le_bytes();
+    assert_eq!(&level[200 + le(level, 168)..], sample.repeat(4));
+}
+
+#[test]
+fn tagged_sprite_variants_stay_inside_their_pack() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let atlas = set(
+        root,
+        "A.xcassets/Game.spriteatlas",
+        json!({"properties":{"on-demand-resource-tags":["game"]}}),
+    );
+    let dir = set(
+        &atlas,
+        "Ship.imageset",
+        json!({"images":[{"filename":"ship.png","scale":"1x"},{"filename":"ship.png","scale":"1x","appearances":[{"appearance":"luminosity","value":"dark"}]}]}),
+    );
+    image::RgbImage::from_pixel(4, 4, image::Rgb([41, 112, 151]))
+        .save(dir.join("ship.png"))
+        .unwrap();
+    let result = tool(root)
+        .args([
+            "--bundle-identifier",
+            "org.example.game",
+            "--enable-on-demand-resources",
+            "YES",
+            "--compile",
+            "out",
+            "A.xcassets",
+        ])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let packs = fs::read_dir(root.join("out/OnDemandResources"))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(packs.len(), 1);
+    let bytes = fs::read(packs[0].path().join("Assets.car")).unwrap();
+    let rows = renditions(&bytes);
+    assert_eq!(rows.len(), 5);
+    for appearance in [0, 1] {
+        for layout in [1003, 1004] {
+            assert!(
+                rows.iter()
+                    .any(|(key, v)| key[0] == appearance && le(v, 36) == layout)
+            );
+        }
+    }
+}
+
+#[test]
+fn data_type_inference_and_system_color_components() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for file in ["document.JSON", "item.xyz", "notes"] {
+        let path = set(
+            root,
+            &format!("A.xcassets/{file}.dataset"),
+            json!({"data":[{"filename":file}]}),
+        );
+        fs::write(path.join(file), file).unwrap();
+    }
+    set(
+        root,
+        "A.xcassets/Blue.colorset",
+        json!({"colors":[{"color":{"reference":"systemBlueColor","platform":"ios"}}]}),
+    );
+    set(
+        root,
+        "A.xcassets/Custom.colorset",
+        json!({"colors":[{"color":{"components":{"red":"0x1FF","green":0.1,"blue":1}}}]}),
+    );
+    let out = tool(root)
+        .args(["--compile", "out", "A.xcassets"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let bytes = fs::read(root.join("out/Assets.car")).unwrap();
+    let rows = renditions(&bytes);
+    assert_eq!(rows.len(), 5);
+    for (file, uti) in [
+        ("document.JSON", "public.json"),
+        ("item.xyz", "dyn.age81u8p4"),
+        ("notes", "dyn.age8u"),
+    ] {
+        let v = rows
+            .iter()
+            .find(|(_, v)| v.ends_with(file.as_bytes()))
+            .unwrap()
+            .1;
+        assert_eq!(&v[40..60], b"CoreStructuredImage\0");
+        assert_eq!(&v[216..216 + uti.len()], uti.as_bytes());
+    }
+    let blue = rows
+        .iter()
+        .find(|(_, v)| v.ends_with(b"systemBlueColor"))
+        .unwrap()
+        .1;
+    assert_eq!(le(blue, 220), 0x101);
+    assert_eq!(&blue[236..244], &f64::from(0.533f32).to_le_bytes());
+    let custom = rows
+        .iter()
+        .find(|(_, v)| v[40..].starts_with(b"Custom\0"))
+        .unwrap()
+        .1;
+    assert_eq!(&custom[228..236], &(511f64 / 4095.).to_le_bytes());
+    assert_eq!(&custom[236..244], &f64::from(0.1f32).to_le_bytes());
+}
+
+#[test]
+fn compression_policy_preserves_alpha_and_selects_smaller_payload() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let pixels = image::RgbaImage::from_fn(160, 160, |x, y| {
+        let v = (y * 160 + x).wrapping_mul(2654435761).rotate_left(x % 23);
+        image::Rgba([v as u8, (v >> 8) as u8, (v >> 16) as u8, 255])
+    });
+    let mut results = Vec::new();
+    for policy in ["lossless", "lossy", "automatic"] {
+        let dir = set(
+            root,
+            "A.xcassets/Photo.imageset",
+            json!({"properties":{"compression-type":policy},"images":[{"filename":"p.png","scale":"1x"}]}),
+        );
+        pixels.save(dir.join("p.png")).unwrap();
+        let out = tool(root)
+            .args(["--compile", "out", "A.xcassets"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let bytes = fs::read(root.join("out/Assets.car")).unwrap();
+        results.push(renditions(&bytes)[0].1.to_vec());
+    }
+    assert_eq!(&results[0][24..28], b"BGRA");
+    assert_eq!(&results[1][24..28], b"GEPJ");
+    assert!(results[1].len() < results[0].len());
+    assert_eq!(results[2], results[1]);
+    let dir = set(
+        root,
+        "A.xcassets/Photo.imageset",
+        json!({"images":[{"filename":"p.png","compression-type":"lossy"}]}),
+    );
+    image::RgbaImage::from_fn(256, 1, |x, _| image::Rgba([127, 9, 38, x as u8]))
+        .save(dir.join("p.png"))
+        .unwrap();
+    let out = tool(root)
+        .args(["--compile", "out", "A.xcassets"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let bytes = fs::read(root.join("out/Assets.car")).unwrap();
+    let data = common::pixels(renditions(&bytes)[0].1);
+    assert!(
+        data.chunks_exact(4)
+            .enumerate()
+            .all(|(i, p)| p[3] as usize == i)
+    );
+}

@@ -82,7 +82,7 @@ impl Packs {
             groups: BTreeMap::new(),
         })
     }
-    pub fn add(&mut self, asset: &Asset, args: &Args) -> Result<()> {
+    pub fn catalog(&mut self, asset: &Asset) -> Result<&mut Catalog> {
         ensure!(
             matches!(
                 asset.kind,
@@ -93,11 +93,11 @@ impl Packs {
                     | Kind::Metal(_)
                     | Kind::StandaloneMip(_)
                     | Kind::Recognition
+                    | Kind::Atlas(_)
             ),
             "Only CAR assets can be placed in on-demand packs"
         );
-        let catalog = self.groups.entry(asset.tags.clone()).or_default();
-        asset.compile(args, catalog)
+        Ok(self.groups.entry(asset.tags.clone()).or_default())
     }
     pub fn finish(
         mut self,
@@ -179,7 +179,7 @@ impl Packs {
                     dir.join("OnDemandResources").join(prefix + &suffix),
                 )
             };
-            let car = catalog.finish(args.deployment_target())?;
+            let car = catalog.finish(args.deployment_target(), args.mac())?;
             let mut metadata = json!({"CFBundleIdentifier":id,"Tags":combination});
             if let Some(value) = priority {
                 metadata["Priority"] = json!(value);

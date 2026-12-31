@@ -234,3 +234,58 @@ fn custom_renderer_receives_only_missing_scales_and_exact_dimensions() {
         }
     }
 }
+
+#[test]
+fn shared_pdf_replays_paths_and_keeps_unsupported_paint() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let cat = root.join("Art.xcassets");
+    let dir = cat.join("Drawing.imageset");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("Contents.json"),json!({"images":[{"filename":"p.pdf","idiom":"universal"}],"properties":{"preserves-vector-representation":true}}).to_string()).unwrap();
+    let input = pdf();
+    for (raw, supported) in [
+        (input.replace("1 0 0 rg", "0 g     "), true),
+        (input, false),
+    ] {
+        fs::write(dir.join("p.pdf"), &raw).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_xactool"))
+            .current_dir(root)
+            .args([
+                "--target-device",
+                "iphone",
+                "--target-device",
+                "ipad",
+                "--compile",
+                "out",
+                "Art.xcassets",
+            ])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let bytes = fs::read(root.join("out/Assets.car")).unwrap();
+        let rows = renditions(&bytes);
+        let pdf = rows.iter().find(|(_, b)| &b[24..28] == b" FDP").unwrap().1;
+        let payload = &pdf[184 + le(pdf, 168)..];
+        assert_eq!(&payload[..4], b"DWAR");
+        assert_eq!(le(payload, 4), 0);
+        if supported {
+            let normalized = &payload[12..];
+            assert!(normalized.starts_with(b"%PDF-1.3"));
+            let doc = lopdf::Document::load_mem(normalized).unwrap();
+            assert_eq!(
+                doc.get_page_content(doc.get_pages()[&1]).unwrap(),
+                b"q Q q 0 0 12 6 re f Q\n"
+            );
+            let bitmap = rows
+                .iter()
+                .find(|(_, b)| le(b, 20) == 100 && le(b, 36) == 12)
+                .unwrap()
+                .1;
+            assert_eq!(&bitmap[24..28], b" 8AG");
+            assert_eq!(&pixels(bitmap)[..24], &[0, 255].repeat(12));
+        } else {
+            assert_eq!(&payload[12..], raw.as_bytes())
+        }
+    }
+}

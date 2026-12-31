@@ -32,7 +32,7 @@ pub struct Entry {
     pub orientation: Option<String>,
     pub minimum_system_version: Option<String>,
     pub appearances: Vec<Value>,
-    display_gamut: Option<String>,
+    pub display_gamut: Option<String>,
     color_space: Option<String>,
     pub color: Option<Value>,
     #[serde(alias = "universial-type-identifier")]
@@ -48,6 +48,13 @@ pub struct Entry {
     graphics_feature_set: Option<String>,
 }
 impl Entry {
+    fn desktop_slot(&self) -> bool {
+        matches!(
+            self.platform.as_deref(),
+            None | Some("macos" | "macosx" | "osx")
+        ) && matches!(self.idiom.as_deref(), None | Some("universal" | "mac"))
+            && self.scale.as_deref() != Some("3x")
+    }
     pub fn traits(&self) -> Result<Traits> {
         let t = self.rendition_traits()?;
         ensure!(
@@ -80,6 +87,7 @@ impl Entry {
             "car" | "carplay" => 4,
             "ipad" => 2,
             "ios-marketing" => 6,
+            "mac" => 7,
             "universal" => 0,
             x => bail!("Unsupported idiom {x}"),
         };
@@ -186,6 +194,7 @@ fn plan_images(
     values: &[(&Entry, Traits)],
     preserve: bool,
     profile: Option<crate::device::Profile>,
+    mac: bool,
 ) -> Vec<ImagePlan> {
     let mut groups = HashMap::<Traits, Variant>::new();
     let mut plans = vec![ImagePlan::default(); values.len()];
@@ -221,7 +230,7 @@ fn plan_images(
         }
         for (slot, taken) in group.raster.iter().enumerate() {
             let scale = slot as u16 + 1;
-            if *taken || profile.is_some_and(|p| p.scale != scale) {
+            if *taken || profile.is_some_and(|p| p.scale != scale) || mac && scale > 2 {
                 continue;
             }
             let i = group.sources[slot].or(group.sources[0]).unwrap_or(highest);
@@ -399,9 +408,22 @@ fn load_entry(
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or_default();
+    if args.mac()
+        && matches!(
+            ext,
+            "launchimage" | "stickerpack" | "stickersiconset" | "arresourcegroup"
+        )
+    {
+        return Ok(());
+    }
     if ext == "icon" {
         ensure!(prefix.is_empty(), "App icons cannot have namespaces");
         assets.push(composer(&path)?);
+        return Ok(());
+    }
+    if ext == "iconset" && args.mac() {
+        ensure!(prefix.is_empty(), "App icons cannot have namespaces");
+        assets.push(iconset(&path)?);
         return Ok(());
     }
     let kind = match ext {
@@ -432,7 +454,15 @@ fn load_entry(
         "stickersiconset" => Kind::StickerIcon,
         "spriteatlas" => {
             let mut sprites = vec![];
-            load(&path, prefix, args, &mut sprites, warnings)?;
+            let namespace = args.mac()
+                && path.join("Contents.json").try_exists()?
+                && contents(&path)?["properties"]["provides-namespace"] == true;
+            let sprite_prefix = if namespace {
+                format!("{prefix}{}/", path.file_stem().unwrap().to_str().unwrap())
+            } else {
+                prefix.to_owned()
+            };
+            load(&path, &sprite_prefix, args, &mut sprites, warnings)?;
             ensure!(
                 sprites.iter().all(|s| matches!(s.kind, Kind::Image)),
                 "Expected image sets in {}",
@@ -523,6 +553,20 @@ fn load_entry(
             true
         });
     }
+    let plain_direction = matches!(kind, Kind::Image)
+        && entries.iter().any(|e| {
+            e.language_direction.is_none()
+                && (!args.mac() || e.desktop_slot())
+                && match e.idiom.as_deref() {
+                    None | Some("universal" | "iphone") => true,
+                    Some("mac" | "ipad") => e.scale.as_deref() != Some("3x"),
+                    Some("car" | "carplay") => e.scale.as_deref() != Some("1x"),
+                    Some("watch") => {
+                        matches!(e.scale.as_deref(), None | Some("2x")) && e.appearances.is_empty()
+                    }
+                    _ => false,
+                }
+        });
     let has_slots = !entries.is_empty();
     for language in entries.iter().filter_map(|e| e.locale.as_deref()) {
         ensure!(
@@ -537,6 +581,9 @@ fn load_entry(
             .is_some_and(|language| !args.includes_language(language))
         {
             return false;
+        }
+        if args.mac() {
+            return e.desktop_slot();
         }
         match e.platform.as_deref() {
             Some("macos" | "tvos" | "watchos" | "visionos") => return false,
@@ -562,7 +609,31 @@ fn load_entry(
             _ => metadata_only,
         }
     });
-    if matches!(kind, Kind::Image) && entries.iter().any(|e| e.language_direction.is_none()) {
+    if args.mac() && matches!(kind, Kind::Mipmap) {
+        // A mipmap set is a texture component. Desktop actool produces no
+        // rendition for a mipmap set outside a texture or cube texture set.
+        return Ok(());
+    }
+    if args.mac() && matches!(kind, Kind::Texture) {
+        entries.retain(|e| e.memory.is_none() && e.graphics_feature_set.is_none());
+        let desktop_faces = entries
+            .iter()
+            .filter(|e| {
+                e.idiom.as_deref() == Some("mac")
+                    && e.filename.as_deref().is_some_and(|f| !f.is_empty())
+            })
+            .map(|e| e.cube_face.clone())
+            .collect::<HashSet<_>>();
+        entries
+            .retain(|e| e.idiom.as_deref() == Some("mac") || !desktop_faces.contains(&e.cube_face));
+        for entry in &mut entries {
+            entry.idiom = None;
+        }
+        if has_slots && entries.is_empty() {
+            return Ok(());
+        }
+    }
+    if plain_direction {
         for entry in &mut entries {
             entry.language_direction = None;
         }
@@ -587,6 +658,9 @@ fn load_entry(
         bail!("{}: {REFERENCE_OBJECT_GUIDANCE}", path.display());
     }
     if metadata_only && has_slots && entries.is_empty() {
+        return Ok(());
+    }
+    if args.mac() && matches!(kind, Kind::Icon) && has_slots && entries.is_empty() {
         return Ok(());
     }
     if matches!(kind, Kind::Image | Kind::Symbol)
@@ -676,6 +750,56 @@ pub fn composer(path: &Path) -> Result<Asset> {
         intent: car::Intent::Automatic,
     })
 }
+pub fn iconset(path: &Path) -> Result<Asset> {
+    ensure!(
+        path.symlink_metadata()?.is_dir(),
+        "Expected an iconset directory"
+    );
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(
+            path.symlink_metadata()?.file_attributes() & 0x400 == 0,
+            "Unsupported iconset reparse point {}",
+            path.display()
+        );
+    }
+    let name = path
+        .file_stem()
+        .and_then(|n| n.to_str())
+        .context("Invalid iconset name")?;
+    let mut entries = Vec::new();
+    for file in fs::read_dir(path)? {
+        let file = file?;
+        let filename = file.file_name();
+        let filename = filename.to_str().context("Invalid iconset filename")?;
+        if filename.starts_with('.') {
+            continue;
+        }
+        let slot = filename
+            .strip_prefix("icon_")
+            .and_then(|s| s.strip_suffix(".png"))
+            .with_context(|| format!("Invalid iconset filename {filename}"))?;
+        let (size, scale) = slot.strip_suffix("@2x").map_or((slot, "1x"), |s| (s, "2x"));
+        entries.push(Entry {
+            filename: Some(filename.into()),
+            idiom: Some("mac".into()),
+            size: Some(size.into()),
+            scale: Some(scale.into()),
+            ..Default::default()
+        });
+    }
+    Ok(Asset {
+        name: name.into(),
+        path: path.into(),
+        kind: Kind::Icon,
+        entries,
+        tags: vec![],
+        preserve_vector: false,
+        symbol_intent: 0,
+        intent: car::Intent::Automatic,
+    })
+}
 pub fn child(dir: &Path, file: &str) -> Result<PathBuf> {
     ensure!(
         !file.is_empty() && !file.contains(['/', '\\', ':']) && file != "." && file != "..",
@@ -724,6 +848,7 @@ impl Asset {
                 )],
                 properties,
                 args.profile,
+                args.mac(),
             );
         }
         if let Kind::Metal(properties) = &self.kind {
@@ -798,7 +923,7 @@ impl Asset {
                     format,
                 ));
             }
-            return car.texture(&self.name, &variants, properties, args.profile);
+            return car.texture(&self.name, &variants, properties, args.profile, args.mac());
         }
         let mut values = vec![];
         let mut pad = HashSet::new();
@@ -855,11 +980,42 @@ impl Asset {
             }
             values.push((entry, t));
         }
+        if args.mac() {
+            // Desktop CoreUI's rendition keys do not use a device idiom.
+            // A Mac-specific slot takes precedence over its universal fallback.
+            let desktop = values
+                .iter()
+                .filter(|(_, t)| t.device == 7)
+                .map(|(_, t)| Traits {
+                    device: 0,
+                    astc: None,
+                    ..*t
+                })
+                .collect::<HashSet<_>>();
+            values
+                .retain(|(_, t)| t.device == 7 || !desktop.contains(&Traits { astc: None, ..*t }));
+            for (_, t) in &mut values {
+                t.device = 0;
+            }
+        }
         let mirror = values.first().is_some_and(|(_, first)| {
-            first.direction != 0 && values.iter().all(|(_, v)| v.direction == first.direction)
+            first.direction != 0
+                && self
+                    .entries
+                    .iter()
+                    .all(|e| e.language_direction == values[0].0.language_direction)
         });
         values
             .retain(|(_, t)| args.device("iphone") || !pad.contains(&Traits { astc: None, ..*t }));
+        if matches!(self.kind, Kind::Image) {
+            let mut covered = HashMap::<Traits, u8>::new();
+            for (_, t) in &values {
+                if matches!(t.device, 1 | 2 | 4) {
+                    *covered.entry(Traits { device: 0, ..*t }).or_default() |= t.device as u8;
+                }
+            }
+            values.retain(|(_, t)| t.device != 0 || covered.get(t) != Some(&7));
+        }
         // An explicit wide-gamut slot takes priority over a derived one.
         let wide_slots: HashSet<_> = values
             .iter()
@@ -872,7 +1028,7 @@ impl Asset {
             })
             .collect();
         let plans = (matches!(self.kind, Kind::Image) && values.iter().any(|(e, _)| vector(e)))
-            .then(|| plan_images(&values, self.preserve_vector, args.profile));
+            .then(|| plan_images(&values, self.preserve_vector, args.profile, args.mac()));
         for (index, (e, mut t)) in values.into_iter().enumerate() {
             match self.kind {
                 Kind::Color => {
@@ -881,13 +1037,27 @@ impl Asset {
                         &self.name,
                         t,
                         car::COLOR,
-                        car::color(&self.name, t, e.color.as_ref().context("Missing color")?)?,
+                        car::color(
+                            &self.name,
+                            t,
+                            e.color.as_ref().context("Missing color")?,
+                            args.mac(),
+                        )?,
                     );
                 }
                 Kind::Data => {
                     let file = e.filename.as_deref().context("Missing data filename")?;
                     let bytes = read(&self.path, file)?;
                     t.scale = 1;
+                    if args.shared_sheets()
+                        && file
+                            .rsplit_once('.')
+                            .is_some_and(|(_, e)| e.eq_ignore_ascii_case("png"))
+                        && bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+                    {
+                        let (img, _) = decode_raster(&bytes, "png", 0)?;
+                        car.data_pixels(&self.name, file, t, img);
+                    }
                     let raw = car::raw_data(file, &bytes, e.universal_type_identifier.as_deref())?;
                     car.add(&self.name, t, car::IMAGE, raw);
                 }
@@ -903,12 +1073,15 @@ impl Asset {
                     }
                     let file = e.filename.as_deref().context("Missing filename")?;
                     let data = read(&self.path, file)?;
+                    let derive_wide = !wide_slots.contains(&t);
+                    t.shared = args.shared_sheets();
+                    t.lossless = e.compression_type.as_deref() == Some("lossless");
                     if matches!(self.kind, Kind::Image)
                         && t.astc.is_none()
                         && t.gamut == 0
                         && e.display_gamut.is_none()
                         && args.profile.is_none_or(|p| p.p3)
-                        && !wide_slots.contains(&t)
+                        && derive_wide
                         && e.resizing.is_none()
                         && e.alignment_insets.is_none()
                         && !matches!(e.compression_type.as_deref(), Some("lossy"))
@@ -917,11 +1090,34 @@ impl Asset {
                         let p3 =
                             matches!(e.color_space.as_deref(), Some("display-p3" | "display-P3"));
                         let high = match ext.as_str() {
-                            "png" if p3 || data.get(24) == Some(&16) => Some(float_raster(
-                                image::codecs::png::PngDecoder::new(Cursor::new(&data))?,
-                                true,
-                                p3,
-                            )?),
+                            "png"
+                                if p3
+                                    || data.get(24) == Some(&16)
+                                    || data.windows(4).any(|v| v == b"iCCP") =>
+                            {
+                                if let Some((wide, (width, height, orientation))) =
+                                    png_extended(&data, p3, !args.shared_sheets())?
+                                {
+                                    car.wide_image(
+                                        &self.name,
+                                        &Source {
+                                            file,
+                                            width,
+                                            height,
+                                            orientation,
+                                        },
+                                        Traits {
+                                            intent: self.intent_for(e),
+                                            mirror,
+                                            ..t
+                                        },
+                                        &wide,
+                                        false,
+                                        args.shared_sheets(),
+                                    )?;
+                                }
+                                None
+                            }
                             "tif" | "tiff" => {
                                 let decoder =
                                     image::codecs::tiff::TiffDecoder::new(Cursor::new(&data))?;
@@ -948,12 +1144,25 @@ impl Asset {
                                 height: image.height(),
                                 orientation,
                             };
-                            let record = src.wide(&image, wide, p3, &mut car.encoder)?;
-                            car.add(&self.name, wide, car::IMAGE, record);
+                            if let Some(pixels) = car::wide::Extended::from_pixels(
+                                image.pixels().map(|p| p.0),
+                                p3,
+                                true,
+                            )? {
+                                car.wide_image(
+                                    &self.name,
+                                    &src,
+                                    wide,
+                                    &pixels,
+                                    false,
+                                    args.shared_sheets(),
+                                )?;
+                            }
                         }
                     }
                     t.mirror = mirror && matches!(self.kind, Kind::Image);
-                    t.space = args.optimization.as_deref() == Some("space");
+                    t.space = args.optimization.as_deref() == Some("space")
+                        || (args.shared_sheets() && matches!(self.kind, Kind::Symbol));
                     if matches!(self.kind, Kind::Symbol)
                         && let Some(symbol) =
                             crate::glyph::Symbol::read(&data).with_context(|| file.to_owned())?
@@ -966,12 +1175,13 @@ impl Asset {
                             self.symbol_intent,
                             mirror,
                             args.profile,
+                            args.mac(),
                         )?;
                         continue;
                     }
 
                     t.intent = self.intent_for(e);
-                    self.image(car, t, data, e, args, plan)
+                    self.image(car, t, data, e, args, plan, derive_wide)
                         .with_context(|| file.to_owned())?;
                 }
                 Kind::Icon
@@ -997,14 +1207,15 @@ impl Asset {
         entry: &Entry,
         args: &Args,
         plan: Option<&ImagePlan>,
+        derive_wide: bool,
     ) -> Result<()> {
         let file = entry.filename.as_deref().context("Missing filename")?;
-        let symbol_scales = [1, 2, 3];
+        let symbol_scales: &[u16] = if args.mac() { &[1, 2] } else { &[1, 2, 3] };
         let scales = plan.map_or_else(
             || {
                 args.profile
                     .as_ref()
-                    .map_or(symbol_scales.as_slice(), |p| std::slice::from_ref(&p.scale))
+                    .map_or(symbol_scales, |p| std::slice::from_ref(&p.scale))
             },
             |p| p.scales.as_slice(),
         );
@@ -1025,6 +1236,53 @@ impl Asset {
                     || entry.color_space.is_some()
                     || !matches!(ext.as_str(), "jpeg" | "jpg") =>
             {
+                if args.shared_sheets()
+                    && t.astc.is_none()
+                    && t.gamut == 0
+                    && color_space == 0
+                    && !matches!(compression, Some("automatic" | "lossy"))
+                {
+                    let (image, orientation) = match &args.cache {
+                        Some(cache) => cache.decoded(&data, &ext)?,
+                        None => shared_raster(&data, &ext)?,
+                    };
+                    let kind = if entry.resizing.is_some() || entry.alignment_insets.is_some() {
+                        Some(car::sheets::classify(&image, false))
+                    } else {
+                        None
+                    };
+                    let (image, geometry) = car::geometry::prepare(
+                        image,
+                        entry.resizing.as_ref(),
+                        entry.alignment_insets.as_ref(),
+                    )?;
+                    let src = Source {
+                        file,
+                        width: image.width(),
+                        height: image.height(),
+                        orientation,
+                    };
+                    if orientation == 1 {
+                        return car.queue_image(
+                            &self.name,
+                            &src,
+                            t,
+                            &image,
+                            false,
+                            kind.map(|k| (geometry, k)),
+                        );
+                    }
+                    let bytes = src.raster(
+                        image,
+                        t,
+                        color_space,
+                        compression,
+                        &mut car.encoder,
+                        geometry.as_ref(),
+                    )?;
+                    car.add(&self.name, t, car::IMAGE, bytes);
+                    return Ok(());
+                }
                 let mut compile = || {
                     let (image, orientation) = decode_raster(&data, &ext, color_space)?;
                     let (image, geometry) = car::geometry::prepare(
@@ -1071,17 +1329,32 @@ impl Asset {
                     let (w, h) = decoder.dimensions();
                     (w, h, decoder.orientation()?.to_exif().into())
                 };
+                let mut payload = data;
+                if t.shared && !t.heif {
+                    match car::jpeg::stored(&payload) {
+                        Ok((normalized, ..)) => payload = normalized,
+                        Err(reason) => eprintln!(
+                            "warning: preserving JPEG {file} without metadata rewriting: {reason}"
+                        ),
+                    }
+                }
                 let bytes = Source {
                     file,
                     width,
                     height,
                     orientation,
                 }
-                .preserved(&data, t, None, &mut car.encoder)?;
+                .preserved(&payload, t, None)?;
                 car.add(&self.name, t, car::IMAGE, bytes);
             }
             "svg" => {
-                let tree = svg_tree(&data)?;
+                let drawing =
+                    if t.shared && args.rasterizer.is_none() && matches!(self.kind, Kind::Image) {
+                        car::drawing::presentation(&data)
+                    } else {
+                        None
+                    };
+                let tree = svg_tree(drawing.as_ref().map_or(data.as_slice(), |s| s.as_bytes()))?;
                 let symbol = if matches!(self.kind, Kind::Symbol) {
                     eprintln!(
                         "warning: {file} is compiled as a static Regular-M image without dynamic symbol weights"
@@ -1105,7 +1378,7 @@ impl Asset {
                     && let Some((scale, part)) = source
                 {
                     t.scale = scale;
-                    let bytes = src.preserved(&data, t, Some((b" GVS", 0)), &mut car.encoder)?;
+                    let bytes = src.preserved(&data, t, Some((b" GVS", 0)))?;
                     car.add(&self.name, t, part, bytes);
                 }
                 let (w, h) = if let Some(node) = symbol {
@@ -1131,8 +1404,36 @@ impl Asset {
                             .context("Cannot render symbol")?;
                     } else if let Some(render) = &args.rasterizer {
                         render(&data, src.width, src.height, pix.data_mut())?;
-                    } else {
+                    } else if !t.shared
+                        || !car::drawing::render(
+                            &tree,
+                            &mut pix,
+                            (f64::from(w * factor), f64::from(h * factor)),
+                            None,
+                        )
+                    {
                         resvg::render(&tree, transform, &mut pix.as_mut());
+                    }
+                    if args.shared_sheets() && t.gamut == 0 && t.astc.is_none() {
+                        let sw = (w * factor / f32::from(declared)).round() as u32;
+                        let sh = (h * factor / f32::from(declared)).round() as u32;
+                        let geometry = (sw != src.width || sh != src.height).then(|| {
+                            car::geometry::Geometry {
+                                layout: 12,
+                                slices: vec![[0, src.height - sh, sw, sh]],
+                                insets: [0; 4],
+                                alignment_size: [src.width, src.height],
+                            }
+                        });
+                        car.queue_image(
+                            &self.name,
+                            &src,
+                            t,
+                            pix.data(),
+                            true,
+                            Some((geometry, car::sheets::classify(pix.data(), true))),
+                        )?;
+                        continue;
                     }
                     let bytes = src.bitmap(pix.data(), t, true, &mut car.encoder, None)?;
                     car.add(&self.name, t, car::IMAGE, bytes);
@@ -1143,6 +1444,18 @@ impl Asset {
                     .map_err(|e| anyhow::anyhow!("Invalid PDF: {e:?}"))?;
                 let pages = pdf.pages();
                 ensure!(pages.len() == 1, "An image asset needs a single-page PDF");
+                let raw = pdf.data().as_ref();
+                let normalized = if t.shared {
+                    match car::pdf::rewrite(raw) {
+                        Ok(data) => Some(data),
+                        Err(err) => {
+                            eprintln!("warning: preserving original PDF {file}: {err}");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
                 if let Some((scale, part)) = source {
                     t.scale = scale;
                     let src = Source {
@@ -1152,15 +1465,31 @@ impl Asset {
                         orientation: 1,
                     };
                     let bytes = src.preserved(
-                        pdf.data().as_ref(),
+                        normalized.as_ref().map_or(raw, |v| v.0.as_slice()),
                         t,
                         Some((b" FDP", 0)),
-                        &mut car.encoder,
                     )?;
                     car.add(&self.name, t, part, bytes);
                 }
-                let page = &pages[0];
+                let car::wide::PdfRasters {
+                    corrected,
+                    wide,
+                    mixed_rgb,
+                } = car::wide::pdf_rasters(pdf.data().as_ref())?;
+                let parse = |bytes: Vec<u8>| {
+                    hayro::hayro_syntax::Pdf::new(bytes)
+                        .map_err(|e| anyhow::anyhow!("Cannot render profiled PDF: {e:?}"))
+                };
+                let corrected = corrected.map(parse).transpose()?;
+                let page = corrected.as_ref().map_or(&pages[0], |pdf| &pdf.pages()[0]);
                 let (w, h) = page.render_dimensions();
+                let wide_pdf = wide
+                    .filter(|_| {
+                        derive_wide && args.shared_sheets() && t.gamut == 0 && t.astc.is_none()
+                    })
+                    .map(parse)
+                    .transpose()?;
+                let wide_cache = hayro::RenderCache::new();
                 let cache = hayro::RenderCache::new();
                 for &scale in scales {
                     t.scale = scale;
@@ -1172,18 +1501,40 @@ impl Asset {
                         width <= 65535 && height <= 65535,
                         "PDF bitmap exceeds renderer limit"
                     );
+                    if t.shared
+                        && t.gamut == 0
+                        && t.astc.is_none()
+                        && let Some((_, page)) = &normalized
+                        && let Some(bitmap) = page.render(width, height, f64::from(factor))
+                    {
+                        let src = Source {
+                            file,
+                            width,
+                            height,
+                            orientation: 1,
+                        };
+                        if derive_wide && let Some(image) = &bitmap.wide {
+                            car.wide_image(&self.name, &src, t, image, true, true)?;
+                        }
+                        let rgba = &bitmap.pixels;
+                        let kind = mixed_rgb
+                            .then(|| (None, (rgba.chunks_exact(4).all(|p| p[3] == 255), false)));
+                        car.queue_image(&self.name, &src, t, rgba, true, kind)?;
+                        continue;
+                    }
+                    let settings = hayro::PixmapSettings {
+                        // hayro truncates the canvas. Size it to the rounded
+                        // dimensions selected above, including fractional PDF pages.
+                        x_scale: (width as f32 / w).next_up(),
+                        y_scale: (height as f32 / h).next_up(),
+                        ..Default::default()
+                    };
                     let pix = hayro::render(
                         page,
                         &cache,
                         &Default::default(),
                         &Default::default(),
-                        &hayro::PixmapSettings {
-                            // hayro truncates the canvas. Size it to the rounded
-                            // dimensions selected above, including fractional PDF pages.
-                            x_scale: (width as f32 / w).next_up(),
-                            y_scale: (height as f32 / h).next_up(),
-                            ..Default::default()
-                        },
+                        &settings,
                     );
                     let src = Source {
                         file,
@@ -1191,6 +1542,34 @@ impl Asset {
                         height,
                         orientation: 1,
                     };
+                    if args.shared_sheets() && t.gamut == 0 && t.astc.is_none() {
+                        if let Some(pdf) = &wide_pdf {
+                            let wide = hayro::render(
+                                &pdf.pages()[0],
+                                &wide_cache,
+                                &Default::default(),
+                                &Default::default(),
+                                &settings,
+                            );
+                            let samples = wide.data_as_u8_slice().chunks_exact(4).map(|p| {
+                                let a = f32::from(p[3]);
+                                let rgb = |v: u8| f32::from(v) / a.max(1.);
+                                [rgb(p[0]), rgb(p[1]), rgb(p[2]), a / 255.]
+                            });
+                            if let Some(image) =
+                                car::wide::Extended::from_pixels(samples, true, false)?
+                            {
+                                car.wide_image(&self.name, &src, t, &image, true, true)?;
+                            }
+                        }
+                        let rgba = pix.data_as_u8_slice();
+                        // Different ICC primaries can give distinct chroma below
+                        // one byte during compositing. Retain the RGB channels.
+                        let kind = mixed_rgb
+                            .then(|| (None, (rgba.chunks_exact(4).all(|p| p[3] == 255), false)));
+                        car.queue_image(&self.name, &src, t, rgba, true, kind)?;
+                        continue;
+                    }
                     let bytes =
                         src.bitmap(pix.data_as_u8_slice(), t, true, &mut car.encoder, None)?;
                     car.add(&self.name, t, car::IMAGE, bytes);
@@ -1208,12 +1587,49 @@ pub fn dimensions(w: u32, h: u32) -> Result<()> {
     );
     Ok(())
 }
+pub fn png_extended(
+    data: &[u8],
+    explicit: bool,
+    preserve_depth: bool,
+) -> Result<Option<(car::wide::Extended, (u32, u32, u32))>> {
+    if data.get(12..16) == Some(b"CgBI") {
+        return Ok(None);
+    }
+    let mut decoder = image::codecs::png::PngDecoder::new(Cursor::new(data))?;
+    let tagged = decoder
+        .icc_profile()?
+        .map(|icc| ColorProfile::new_from_slice(&icc))
+        .transpose()?
+        .is_some_and(|p| car::wide::display_p3(&p));
+    if !explicit && !tagged && data.get(24) != Some(&16) {
+        return Ok(None);
+    }
+    let (image, orientation) = float_raster(decoder, true, explicit || tagged)?;
+    let pixels = car::wide::Extended::from_pixels(
+        image.pixels().map(|p| p.0),
+        explicit || tagged,
+        explicit || (preserve_depth && data.get(24) == Some(&16)),
+    )?;
+    Ok(pixels.map(|p| (p, (image.width(), image.height(), orientation))))
+}
+
 pub fn png(data: &[u8]) -> Result<(RgbaImage, u32)> {
+    if data.get(12..16) == Some(b"CgBI") {
+        return Ok((crate::cgbi::decode(data)?, 1));
+    }
     raster(
         image::codecs::png::PngDecoder::new(Cursor::new(data))?,
         None,
     )
 }
+pub(crate) fn shared_raster(data: &[u8], ext: &str) -> Result<(RgbaImage, u32)> {
+    if ext == "png" && data.get(12..16) != Some(b"CgBI") {
+        car::wide::shared_png(data)
+    } else {
+        decode_raster(data, ext, 0)
+    }
+}
+
 pub fn decode_raster(data: &[u8], ext: &str, gamut: u16) -> Result<(RgbaImage, u32)> {
     if ext == "png" && data.get(12..16) == Some(b"CgBI") {
         return Ok((crate::cgbi::decode(data)?, 1));
@@ -1235,13 +1651,19 @@ pub fn decode_raster(data: &[u8], ext: &str, gamut: u16) -> Result<(RgbaImage, u
         )
     }
 }
+pub fn texture_options(bytes: &[u8]) -> Result<heifer::Options> {
+    let (w, h, _) = heif::info(bytes)?;
+    dimensions(w, h)?;
+    Ok(heifer::Options::new()
+        .with_max_memory_bytes(512 * 1024 * 1024)
+        .with_max_threads(1))
+}
 pub fn texture_image(bytes: &[u8], colors: bool) -> Result<RgbaImage> {
+    if bytes.get(12..16) == Some(b"CgBI") {
+        return crate::cgbi::decode(bytes);
+    }
     if bytes.get(4..8) == Some(b"ftyp") {
-        let (w, h, _) = heif::info(bytes)?;
-        dimensions(w, h)?;
-        let options = heifer::Options::new()
-            .with_max_memory_bytes(512 * 1024 * 1024)
-            .with_max_threads(1);
+        let options = texture_options(bytes)?;
         let rgba = if colors {
             heifer::decode_srgb_rgba8(bytes, &options)?
         } else {
@@ -1261,7 +1683,11 @@ pub fn texture_image(bytes: &[u8], colors: bool) -> Result<RgbaImage> {
             image::codecs::jpeg::JpegDecoder::new(Cursor::new(bytes))?,
             gamut,
         )?,
-        _ => bail!("Use PNG, JPEG or HEIF for a mipmap level"),
+        image::ImageFormat::Tiff => raster(
+            image::codecs::tiff::TiffDecoder::new(Cursor::new(bytes))?,
+            gamut,
+        )?,
+        _ => bail!("Use PNG, TIFF, JPEG or HEIF for a mipmap level"),
     };
     ensure!(
         orientation == 1,
@@ -1311,7 +1737,10 @@ pub fn float_raster(
     );
     Ok((image, orientation))
 }
-fn raster(mut decoder: impl ImageDecoder, gamut: Option<u16>) -> Result<(RgbaImage, u32)> {
+pub(crate) fn raster(
+    mut decoder: impl ImageDecoder,
+    gamut: Option<u16>,
+) -> Result<(RgbaImage, u32)> {
     let (w, h) = decoder.dimensions();
     dimensions(w, h)?;
     let orientation = decoder.orientation()?.to_exif().into();

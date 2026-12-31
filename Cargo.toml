@@ -3,7 +3,7 @@ name = "xactool"
 version = "0.1.0"
 license = "Apache-2.0"
 edition = "2024"
-description = "iOS asset catalog compiler for XAppStudio"
+description = "Apple asset catalog compiler for XAppStudio"
 publish = false
 repository = "https://github.com/XAppTools/xactool"
 
@@ -13,7 +13,7 @@ swift = []
 [dependencies]
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"] }
-flate2 = "1.1"
+flate2 = { version = "1.1", features = ["zlib"] }
 hayro = "0.10"
 half = "2.7.1"
 heifer = { version = "1.12", default-features = false, features = ["heic"] }
@@ -33,6 +33,15 @@ sha2 = "0.11"
 tempfile = "3.27"
 unicode-normalization = "0.1"
 zip = "8.6"
+time = { version = "0.3", default-features = false }
+lopdf = { version = "0.42.0", default-features = false }
+
+[[example]]
+name = "car-bitmap"
+path = "tests/apple/bitmap.rs"
+
+[build-dependencies]
+cc = "1"
 
 [dev-dependencies]
 astc-decode = "0.3.1"

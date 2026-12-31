@@ -23,26 +23,7 @@ fn color(input: &Value) -> Result<[f32; 4]> {
         ("extended-gray", [g, a]) => [*g, *g, *g, *a],
         ("srgb" | "extended-srgb", [r, g, b, a]) => [*r, *g, *b, *a],
         ("display-p3", [r, g, b, a]) => {
-            // Display P3 and sRGB share a transfer curve and D65 white point.
-            let [r, g, b] = [*r, *g, *b].map(|v| {
-                if v <= 0.04045 {
-                    v / 12.92
-                } else {
-                    ((v + 0.055) / 1.055).powf(2.4)
-                }
-            });
-            let [r, g, b] = [
-                1.224745 * r - 0.224904 * g,
-                -0.042058 * r + 1.042081 * g,
-                -0.019642 * r - 0.078655 * g + 1.098537 * b,
-            ]
-            .map(|v| {
-                if v <= 0.0031308 {
-                    12.92 * v
-                } else {
-                    1.055 * v.powf(1.0 / 2.4) - 0.055
-                }
-            });
+            let [r, g, b] = crate::car::wide::p3_to_extended([*r, *g, *b]);
             [r, g, b, *a]
         }
         _ => bail!("Unsupported icon color {input}"),
@@ -222,10 +203,8 @@ fn artwork(path: &Path, name: &str) -> Result<(Pixmap, Option<Vec<u8>>)> {
         resvg::render(&tree, Transform::default(), &mut art.as_mut());
         Ok((art, Some(data)))
     } else {
-        let reader = image::ImageReader::new(std::io::Cursor::new(&data)).with_guessed_format()?;
-        let (w, h) = reader.into_dimensions()?;
-        dimensions(w, h)?;
-        let img = image::load_from_memory(&data)?.into_rgba8();
+        let img = crate::assets::texture_image(&data, true)?;
+        let (w, h) = img.dimensions();
         let mut art = Pixmap::new(w, h).context("Invalid image dimensions")?;
         for (pixel, p) in art.pixels_mut().iter_mut().zip(img.pixels()) {
             *pixel = ColorU8::from_rgba(p[0], p[1], p[2], p[3]).premultiply();

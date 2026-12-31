@@ -50,8 +50,6 @@ impl Cache {
         insets: Option<&serde_json::Value>,
         compile: impl FnOnce() -> Result<Vec<u8>>,
     ) -> Result<Vec<u8>> {
-        let mut digest = Sha256::new();
-        digest.update(self.compiler);
         let options = serde_json::to_vec(&(
             file,
             traits.scale,
@@ -65,6 +63,37 @@ impl Cache {
             resizing,
             insets,
         ))?;
+        self.cached(data, &options, "csi", b"ISTC", 184, compile)
+    }
+
+    pub fn decoded(&self, data: &[u8], ext: &str) -> Result<(image::RgbaImage, u32)> {
+        let bytes = self.cached(data, ext.as_bytes(), "rgba", b"RGBA", 20, || {
+            let (image, orientation) = crate::assets::shared_raster(data, ext)?;
+            let mut raw = b"RGBA".to_vec();
+            for v in [image.width(), image.height(), orientation] {
+                raw.extend(v.to_le_bytes());
+            }
+            raw.extend(image.as_raw());
+            Ok(raw)
+        })?;
+        let word = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
+        let img = image::RgbaImage::from_raw(word(4), word(8), bytes[16..].to_vec())
+            .context("Damaged raster cache dimensions")?;
+        Ok((img, word(12)))
+    }
+
+    fn cached(
+        &self,
+        data: &[u8],
+        options: &[u8],
+        suffix: &str,
+        magic: &[u8],
+        minimum: u64,
+        compile: impl FnOnce() -> Result<Vec<u8>>,
+    ) -> Result<Vec<u8>> {
+        let mut digest = Sha256::new();
+        digest.update(self.compiler);
+        digest.update(magic);
         digest.update((options.len() as u64).to_le_bytes());
         digest.update(options);
         digest.update(data);
@@ -74,7 +103,8 @@ impl Cache {
             use std::fmt::Write;
             write!(name, "{b:02x}")?;
         }
-        name.push_str(".csi");
+        name.push('.');
+        name.push_str(suffix);
         let path = self.dir.join(name);
         crate::check_output(&path, None)?;
         let checksum = |bytes: &[u8]| {
@@ -86,12 +116,15 @@ impl Cache {
         match fs::File::open(&path) {
             Ok(mut file) => {
                 let size = file.metadata()?.len();
-                if (216..=512 * 1024 * 1024).contains(&size) {
+                if (minimum + 32..=512 * 1024 * 1024).contains(&size) {
                     let mut expected = [0; 32];
                     file.read_exact(&mut expected)?;
                     let mut bytes = Vec::with_capacity(size as usize - 32);
                     file.take(size - 32).read_to_end(&mut bytes)?;
-                    if bytes.starts_with(b"ISTC") && checksum(&bytes)[..] == expected {
+                    if bytes.len() as u64 + 32 == size
+                        && bytes.starts_with(magic)
+                        && checksum(&bytes)[..] == expected
+                    {
                         return Ok(bytes);
                     }
                 }

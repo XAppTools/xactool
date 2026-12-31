@@ -8,6 +8,7 @@ mod composer;
 mod device;
 mod glyph;
 mod heif;
+mod icns;
 mod icons;
 mod launch;
 mod names;
@@ -30,13 +31,13 @@ use std::{
 pub type SvgRasterizer = Box<dyn Fn(&[u8], u32, u32, &mut [u8]) -> Result<()>>;
 
 #[derive(Parser)]
-#[command(about = "Compile iOS asset catalogs", disable_version_flag = true)]
+#[command(about = "Compile Apple asset catalogs", disable_version_flag = true)]
 struct Args {
     #[arg(long)]
     version: bool,
     #[arg(long)]
     compile: Option<PathBuf>,
-    #[arg(long,default_value="iphoneos",value_parser=["iphoneos","iphonesimulator","ios"])]
+    #[arg(long,default_value="iphoneos",value_parser=["iphoneos","iphonesimulator","ios","macosx"])]
     platform: String,
     #[arg(long)]
     minimum_deployment_target: Option<String>,
@@ -152,6 +153,9 @@ fn valid_language(language: &str) -> bool {
         .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 impl Args {
+    fn mac(&self) -> bool {
+        self.platform == "macosx"
+    }
     fn includes_language(&self, language: &str) -> bool {
         self.include_language.is_empty()
             || self
@@ -160,6 +164,23 @@ impl Args {
                 .any(|l| l.eq_ignore_ascii_case(language))
     }
     fn select_devices(&mut self) -> Result<()> {
+        if self.mac() {
+            ensure!(
+                self.target_device.iter().all(|d| d == "mac"),
+                "Use --target-device mac for macOS catalogs"
+            );
+            ensure!(
+                self.filter_for_thinning_device_configuration.is_none()
+                    && self.filter_for_device_model.is_none(),
+                "iOS device model thinning is unavailable for macOS catalogs"
+            );
+            if let Some(target) = self.minimum_deployment_target.as_deref() {
+                launch::version(target)
+                    .map_err(|_| anyhow::anyhow!("Invalid macOS deployment target {target}"))?;
+            }
+            self.target_device = vec!["mac".into()];
+            return Ok(());
+        }
         self.target_device
             .retain(|d| matches!(d.as_str(), "iphone" | "ipad" | "car"));
         let Some(model) = self
@@ -198,11 +219,19 @@ impl Args {
         }
         Ok(())
     }
+    // Keep independently addressable bitmaps for single-family builds and time optimization.
+    fn shared_sheets(&self) -> bool {
+        self.optimization.as_deref() != Some("time")
+            && self.target_device.iter().any(|d| d == "iphone")
+            && self.target_device.iter().any(|d| d == "ipad")
+    }
     fn device(&self, device: &str) -> bool {
         self.target_device.is_empty() || self.target_device.iter().any(|d| d == device)
     }
     fn deployment_target(&self) -> &str {
-        self.minimum_deployment_target.as_deref().unwrap_or("15.0")
+        self.minimum_deployment_target
+            .as_deref()
+            .unwrap_or(if self.mac() { "12.0" } else { "15.0" })
     }
 }
 
@@ -365,6 +394,20 @@ fn compile(
     let blocked = assets
         .iter()
         .filter_map(|a| {
+            if args.mac()
+                && !matches!(
+                    a.kind,
+                    assets::Kind::Image
+                        | assets::Kind::Color
+                        | assets::Kind::Data
+                        | assets::Kind::Symbol
+                        | assets::Kind::Icon
+                        | assets::Kind::Metal(_)
+                        | assets::Kind::Atlas(_)
+                )
+            {
+                return Some(a.path.display().to_string());
+            }
             if a.kind.metadata_only() {
                 return Some(a.path.display().to_string());
             }
@@ -383,7 +426,8 @@ fn compile(
         .collect::<Vec<_>>();
     ensure!(
         blocked.is_empty(),
-        "Unsupported or missing iOS assets for Assets.car: {}",
+        "Unsupported or missing {} assets for Assets.car: {}",
+        if args.mac() { "macOS" } else { "iOS" },
         blocked.join(", ")
     );
     let mut car = car::Catalog::default();
@@ -394,17 +438,45 @@ fn compile(
         .chain(&args.alternate_app_icon)
         .collect();
     let mut seen = BTreeSet::new();
-    let native_atlas = args.optimization.as_deref() == Some("space") || assets.iter().any(|a|matches!(&a.kind,assets::Kind::Atlas(sprites) if a.name.contains('/') || sprites.iter().any(|s|s.entries.iter().any(|e|e.language_direction.is_some()))));
+    let mut packs = packs::Packs::new(args)?;
+    let odr = packs.enabled;
+    if args.mac() {
+        ensure!(
+            !odr && args.launch_image.is_none() && !args.include_sticker_content,
+            "iOS launch images, stickers and on-demand packs are unavailable for macOS catalogs"
+        );
+    }
+    let native_atlas = |a: &assets::Asset| {
+        args.mac()
+            || args.shared_sheets()
+            || args.optimization.as_deref() == Some("space")
+            || odr && !a.tags.is_empty()
+            || match &a.kind {
+                assets::Kind::Atlas(sprites) => {
+                    a.name.contains('/')
+                        || sprites.iter().any(|s| {
+                            s.entries.iter().any(|e| {
+                                e.language_direction.is_some()
+                                    || !e.appearances.is_empty()
+                                    || e.display_gamut.is_some()
+                            })
+                        })
+                }
+                _ => false,
+            }
+    };
     if args.flattened_app_icon_path.is_some() {
         ensure!(
             args.app_icon.is_some(),
             "Specify --app-icon with --flattened-app-icon-path"
         );
     }
-    if native_atlas {
+    {
         let mut names: BTreeSet<_> = assets.iter().map(|asset| &asset.name).collect();
         for asset in assets {
-            if let assets::Kind::Atlas(sprites) = &asset.kind {
+            if native_atlas(asset)
+                && let assets::Kind::Atlas(sprites) = &asset.kind
+            {
                 for sprite in sprites {
                     ensure!(
                         names.insert(&sprite.name),
@@ -416,11 +488,17 @@ fn compile(
         }
     }
     let mut launch = args.launch_image.as_deref();
-    let mut packs = packs::Packs::new(args)?;
     for asset in assets {
         if let assets::Kind::Stickers(spec) = &asset.kind {
             if args.include_sticker_content
-                || args.stickers_icon_role.as_deref() != Some("host-app")
+                || (args.stickers_icon_role.as_deref() != Some("host-app")
+                    && (!args.bundle_identifier.is_empty()
+                        || args.sticker_pack_identifier_prefix.is_some()
+                        || !args.sticker_pack_strings_file.is_empty()
+                        || asset
+                            .path
+                            .ancestors()
+                            .any(|p| p.extension().is_some_and(|e| e == "xcstickers"))))
             {
                 stickers::pack(args, asset, spec, dir, outputs, &mut info)
                     .with_context(|| Location::at(&asset.path))?;
@@ -435,9 +513,23 @@ fn compile(
             continue;
         }
         if !asset.tags.is_empty() && packs.enabled {
-            packs
-                .add(asset, args)
+            let catalog = packs
+                .catalog(asset)
                 .with_context(|| Location::at(&asset.path))?;
+            if let assets::Kind::Atlas(sprites) = &asset.kind {
+                atlas::compile(
+                    &asset.name,
+                    sprites,
+                    dir,
+                    outputs,
+                    Some(catalog),
+                    true,
+                    false,
+                )
+            } else {
+                asset.compile(args, catalog)
+            }
+            .with_context(|| Location::at(&asset.path))?;
             continue;
         }
         if let assets::Kind::Atlas(sprites) = &asset.kind {
@@ -446,7 +538,9 @@ fn compile(
                 sprites,
                 dir,
                 outputs,
-                native_atlas.then_some(&mut car),
+                native_atlas(asset).then_some(&mut car),
+                args.mac() || args.shared_sheets(),
+                args.mac(),
             )
             .with_context(|| Location::at(&asset.path))?;
             continue;
@@ -470,10 +564,18 @@ fn compile(
             continue;
         }
         if matches!(asset.kind, assets::Kind::Icon) {
-            if !pending.remove(&asset.name) && !args.include_all_app_icons {
+            if !pending.remove(&asset.name)
+                && !args.include_all_app_icons
+                && !(args.mac() && asset.path.extension().is_some_and(|e| e == "iconset"))
+            {
                 continue;
             }
             ensure!(seen.insert(&asset.name), "Duplicate icon {}", asset.name);
+            if args.mac() {
+                icns::compile(asset, args, &mut car, dir, outputs, &mut info)
+                    .with_context(|| Location::at(&asset.path))?;
+                continue;
+            }
             let icons = icons::Icons::compile(asset, args, &mut car, &mut info)
                 .with_context(|| Location::at(&asset.path))?;
             if args.app_icon.as_ref() == Some(&asset.name) {
@@ -508,7 +610,11 @@ fn compile(
     }
     let manifest = packs.finish(args, dir, outputs)?;
     ensure!(launch.is_none(), "Missing iOS launch image set: {launch:?}");
-    ensure!(pending.is_empty(), "Missing iOS app icon sets: {pending:?}");
+    ensure!(
+        pending.is_empty(),
+        "Missing {} app icon sets: {pending:?}",
+        if args.mac() { "macOS" } else { "iOS" }
+    );
     if let Some(path) = &args.output_partial_info_plist {
         if args.include_partial_info_plist_localizations.as_deref() != Some("NO") {
             let mut languages = BTreeSet::new();
@@ -537,15 +643,17 @@ fn compile(
             "Conflicting partial plist output"
         );
     }
-    ensure!(
-        outputs
-            .insert(
-                dir.join("Assets.car"),
-                car.finish(args.deployment_target())?
-            )
-            .is_none(),
-        "Conflicting Assets.car output"
-    );
+    if !args.mac() || !car.is_empty() {
+        ensure!(
+            outputs
+                .insert(
+                    dir.join("Assets.car"),
+                    car.finish(args.deployment_target(), args.mac())?
+                )
+                .is_none(),
+            "Conflicting Assets.car output"
+        );
+    }
     Ok(manifest)
 }
 fn check_output(path: &Path, compile: Option<&Path>) -> Result<()> {
@@ -703,6 +811,10 @@ fn run(args: &mut Args, report: &mut Report) -> Result<()> {
 fn load_catalogs(args: &Args, report: &mut Report) -> Result<Vec<assets::Asset>> {
     let mut assets = vec![];
     for dir in &args.inputs {
+        if args.mac() && dir.extension().is_some_and(|e| e == "iconset") {
+            assets.push(assets::iconset(dir).with_context(|| Location::at(dir))?);
+            continue;
+        }
         if dir.extension().is_some_and(|e| e == "icon") {
             assets.push(assets::composer(dir).with_context(|| dir.display().to_string())?);
             continue;
@@ -722,6 +834,14 @@ fn load_catalogs(args: &Args, report: &mut Report) -> Result<Vec<assets::Asset>>
             }
         })?;
     }
+    let mut images = BTreeSet::new();
+    assets.retain(|asset| {
+        if matches!(asset.kind,assets::Kind::Image) && !images.insert(asset.name.clone()){
+            report.warnings.push(Diagnostic{location:Some(Location::at(&asset.path).0),message:format!("The image set name \"{}\" is used by multiple image sets. Keeping the first set.",asset.name)});
+            return false;
+        }
+        true
+    });
     for asset in &mut assets {
         packs::normalize(&mut asset.tags)?;
     }
@@ -893,6 +1013,9 @@ impl XCAssetCompiler {
         args.inputs = inputs;
         args.minimum_deployment_target = Some(self.deployment_target);
         args.target_device = self.target_devices;
+        if args.target_device.iter().any(|device| device == "mac") {
+            args.platform = "macosx".into();
+        }
         args.select_devices()?;
         args.app_icon = app_icon;
         args.rasterizer = self.rasterizer;

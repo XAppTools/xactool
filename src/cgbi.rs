@@ -10,6 +10,7 @@ pub fn decode(bytes: &[u8]) -> Result<RgbaImage> {
         "Invalid CgBI signature"
     );
     let mut input = &bytes[8..];
+    let mut opaque = false;
     let mut size = None;
     let mut compressed = Vec::new();
     loop {
@@ -49,7 +50,8 @@ pub fn decode(bytes: &[u8]) -> Result<RgbaImage> {
                 ensure!(n == 0 && input.is_empty(), "Invalid CgBI end");
                 break;
             }
-            b"CgBI" | b"PLTE" => {}
+            b"CgBI" => opaque = body == 0x50002006u32.to_be_bytes(),
+            b"PLTE" => {}
             tag => ensure!(tag[0].is_ascii_lowercase(), "Unknown critical CgBI chunk"),
         }
     }
@@ -87,7 +89,11 @@ pub fn decode(bytes: &[u8]) -> Result<RgbaImage> {
             current[i] = current[i].wrapping_add(prediction);
         }
         for (pixel, p) in row.zip(current.chunks_exact(bpp)) {
-            let a = p.get(3).copied().unwrap_or(255);
+            let a = if opaque {
+                255
+            } else {
+                p.get(3).copied().unwrap_or(255)
+            };
             let straight = |v: u8| {
                 if a == 0 {
                     0
@@ -104,4 +110,86 @@ pub fn decode(bytes: &[u8]) -> Result<RgbaImage> {
         "Unexpected CgBI stream size"
     );
     Ok(image)
+}
+
+fn chunk(out: &mut Vec<u8>, name: &[u8; 4], body: &[u8]) -> Result<()> {
+    out.extend(u32::try_from(body.len())?.to_be_bytes());
+    let mut crc = Crc::default();
+    crc.update(name);
+    crc.update(body);
+    out.extend(name);
+    out.extend(body);
+    out.extend(crc.sum().to_be_bytes());
+    Ok(())
+}
+
+// The two IDAT chunks form one raw DEFLATE stream. A full flush at
+// the row boundary lets an iDOT reader start from the second chunk.
+pub fn encode(image: &RgbaImage) -> Result<Vec<u8>> {
+    use flate2::{Compress, Compression, FlushCompress, Status};
+    let (w, h) = image.dimensions();
+    crate::assets::dimensions(w, h)?;
+    let stride = 1 + 4 * w as usize;
+    let mut pixels = Vec::with_capacity(stride * h as usize);
+    let mut opaque = true;
+    for row in image.rows() {
+        pixels.push(0);
+        for p in row {
+            let [r, g, b, a] = p.0;
+            opaque &= a == 255;
+            let premul = |v: u8| ((u16::from(v) * u16::from(a) + 127) / 255) as u8;
+            pixels.extend([premul(b), premul(g), premul(r), a]);
+        }
+    }
+    let mut result = b"\x89PNG\r\n\x1a\n".to_vec();
+    let flags = if opaque { 0x50002006u32 } else { 0x50002002 };
+    chunk(&mut result, b"CgBI", &flags.to_be_bytes())?;
+    let mut header = w.to_be_bytes().to_vec();
+    header.extend(h.to_be_bytes());
+    header.extend([8, 6, 0, 0, 0]);
+    chunk(&mut result, b"IHDR", &header)?;
+    chunk(&mut result, b"gAMA", &45455u32.to_be_bytes())?;
+    chunk(&mut result, b"sRGB", &[0])?;
+    let mut encoder = Compress::new(Compression::best(), false);
+    let mut bytes = Vec::new();
+    let mut write = |input: &[u8], flush| -> Result<usize> {
+        let before = encoder.total_in();
+        loop {
+            let consumed = (encoder.total_in() - before) as usize;
+            bytes.reserve(65536);
+            let status = encoder.compress_vec(&input[consumed..], &mut bytes, flush)?;
+            if status == Status::StreamEnd
+                || (flush == FlushCompress::Full
+                    && bytes.len() < bytes.capacity()
+                    && encoder.total_in() - before == input.len() as u64)
+            {
+                return Ok(bytes.len());
+            }
+            ensure!(status != Status::BufError, "Cannot compress PNG scanlines");
+        }
+    };
+    if w * h >= 4096 && h >= 2 {
+        let first = h.div_ceil(2);
+        let (top, bottom) = pixels.split_at(first as usize * stride);
+        let split = write(top, FlushCompress::Full)?;
+        write(bottom, FlushCompress::Finish)?;
+        let offsets = [
+            2,
+            0,
+            first,
+            40,
+            first,
+            h - first,
+            52 + u32::try_from(split)?,
+        ];
+        let index: Vec<_> = offsets.into_iter().flat_map(u32::to_be_bytes).collect();
+        chunk(&mut result, b"iDOT", &index)?;
+        chunk(&mut result, b"IDAT", &bytes[..split])?;
+        chunk(&mut result, b"IDAT", &bytes[split..])?;
+    } else {
+        write(&pixels, FlushCompress::Finish)?;
+        chunk(&mut result, b"IDAT", &bytes)?;
+    }
+    chunk(&mut result, b"IEND", &[])?;
+    Ok(result)
 }

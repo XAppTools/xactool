@@ -4,21 +4,41 @@ use lzfse_rust::LzfseEncoder;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod coverage;
+mod dmp2;
+pub(crate) mod drawing;
 pub mod geometry;
+pub(crate) mod jpeg;
 pub mod layers;
+mod lzfse;
+mod metadata;
+pub(crate) mod pdf;
+mod qsort;
 mod recognition;
 pub mod sheets;
+mod stroke;
 pub mod texture;
-mod wide;
+pub mod wide;
 pub const TINTED: u16 = 10;
 pub const ICON: u16 = 220;
 pub const IMAGE: u16 = 181;
 pub const VECTOR: u16 = 42;
 pub const COLOR: u16 = 217;
 const GLYPH: u16 = 59;
-const ATTRS: [u32; 19] = [
-    7, 13, 12, 15, 16, 26, 27, 9, 8, 25, 24, 4, 20, 21, 23, 22, 17, 1, 2,
+const ATTRS: [u32; 21] = [
+    7, 13, 12, 15, 16, 26, 27, 9, 8, 25, 24, 4, 20, 21, 23, 22, 17, 1, 2, 3, 11,
 ];
+// AppKit/CoreUI uses this order for its baseline key format. Other
+// attributes are included when the selected asset slots require them.
+const MAC_ATTRIBUTES: [u32; 9] = [7, 13, 1, 2, 3, 17, 9, 11, 12];
+const MAC_APPEARANCES: [u16; 6] = [0, 1, 3, 6, 8, 5];
+fn appearance_key(id: u16, mac: bool) -> u16 {
+    if mac && id != TINTED {
+        MAC_APPEARANCES[id as usize]
+    } else {
+        id
+    }
+}
 const AUTHOR: &str = "xcasset-compiler clean-room CAR writer (Assets.car v1)";
 #[derive(Default, Clone, Copy, PartialEq, Eq, Hash, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -35,6 +55,7 @@ pub struct Traits {
     pub locale: u16,
     pub scale: u16,
     pub device: u16,
+    pub subtype: u16,
     pub icon: u16,
     pub page: u16,
     pub weight: u16,
@@ -45,6 +66,8 @@ pub struct Traits {
     pub keeps_vector: bool,
     pub mirror: bool,
     pub space: bool,
+    pub shared: bool,
+    pub lossless: bool,
     pub astc: Option<texture::Footprint>,
     pub gamut: u16,
     pub graphics: u16,
@@ -60,7 +83,7 @@ impl Traits {
             t.locale,
             t.scale,
             t.device,
-            0,
+            t.subtype,
             t.weight,
             t.size,
             t.icon,
@@ -81,6 +104,8 @@ impl Traits {
             id,
             element,
             part,
+            0,
+            0,
         ]
     }
 }
@@ -92,6 +117,7 @@ pub struct Catalog {
     appearances: BTreeSet<u16>,
     locales: BTreeMap<String, u16>,
     identifiers: BTreeSet<u16>,
+    image_pages: BTreeMap<sheets::Group, Vec<sheets::Member>>,
     glyph_pages: BTreeMap<u16, Vec<sheets::GlyphImage>>,
 }
 fn words(v: &mut Vec<u8>, ns: &[u32]) {
@@ -103,6 +129,10 @@ fn padded(v: &mut Vec<u8>, s: &str, len: usize) {
     v.resize(end, 0);
 }
 impl Catalog {
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty() && self.image_pages.is_empty() && self.glyph_pages.is_empty()
+    }
+
     pub fn locale(&mut self, language: &str) -> Result<u16> {
         let next = u16::try_from(self.locales.len() + 1).context("Too many asset locales")?;
         Ok(*self.locales.entry(language.to_owned()).or_insert(next))
@@ -149,7 +179,9 @@ impl Catalog {
             part,
         );
         for ((slot, a), v) in mask.iter_mut().zip(ATTRS).zip(key) {
-            *slot |= if matches!(a, 7 | 17 | 1 | 2) || v >= 32 {
+            *slot |= if a == 16 && v == 1792 {
+                1 << 16
+            } else if matches!(a, 7 | 17 | 1 | 2) || v >= 32 {
                 u32::MAX
             } else {
                 1 << v
@@ -162,6 +194,7 @@ impl Catalog {
         &mut self,
         name: &str,
         device: u16,
+        subtype: u16,
         sizes: &BTreeSet<(u16, u16)>,
     ) -> Result<()> {
         let mut data = Source {
@@ -184,6 +217,7 @@ impl Catalog {
             Traits {
                 scale: 1,
                 device,
+                subtype,
                 ..Default::default()
             },
             218,
@@ -200,6 +234,7 @@ impl Catalog {
         intent: u32,
         mirror: bool,
         profile: Option<crate::device::Profile>,
+        mac: bool,
     ) -> Result<()> {
         t.scale = 1;
         let source = Source {
@@ -227,9 +262,11 @@ impl Catalog {
             let mut data = source.header(4 | (u32::from(mirror) << 6), 100, b" GVS", 0, 1017, None);
             let vertical = glyph.vertical_margin.to_bits();
             use crate::glyph::{Size, Weight};
-            let drawing = match (glyph.weight, glyph.size) {
-                (Weight::Regular, Size::Medium) => Some(glyph.svg.as_str()),
-                (Weight::Regular, Size::Small) => symbol.derived_medium.as_deref(),
+            // The point-size cache is derived from iOS reference glyphs.
+            // Desktop symbols keep their vector glyph records.
+            let drawing = match (mac, glyph.weight, glyph.size) {
+                (false, Weight::Regular, Size::Medium) => Some(glyph.svg.as_str()),
+                (false, Weight::Regular, Size::Small) => symbol.derived_medium.as_deref(),
                 _ => None,
             };
             let cache = drawing.is_some();
@@ -258,7 +295,15 @@ impl Catalog {
             }
             words(&mut data, &[1019, 12, 1, intent, layers]);
             set_length(&mut data, 168, 184)?;
-            raw_payload(&mut data, glyph.svg.as_bytes(), Some(&mut self.encoder))?;
+            raw_payload(
+                &mut data,
+                glyph.svg.as_bytes(),
+                if t.shared {
+                    Storage::Smallest
+                } else {
+                    Storage::Lzfse
+                },
+            )?;
             self.add(name, t, GLYPH, data);
             if let Some(drawing) = drawing {
                 let svg =
@@ -286,7 +331,16 @@ impl Catalog {
                         let transform =
                             resvg::tiny_skia::Transform::from_scale(factor as f32, factor as f32)
                                 .post_translate(0., (f64::from(h) - height) as f32);
-                        resvg::render(&tree, transform, &mut pix.as_mut());
+                        if !t.shared
+                            || !drawing::render(
+                                &tree,
+                                &mut pix,
+                                (width * factor, height),
+                                Some((&glyph.svg, factor)),
+                            )
+                        {
+                            resvg::render(&tree, transform, &mut pix.as_mut());
+                        }
                         let src = Source {
                             file,
                             width: w,
@@ -323,7 +377,8 @@ impl Catalog {
         }
         Ok(())
     }
-    pub fn finish(mut self, minimum: &str) -> Result<Vec<u8>> {
+    pub fn finish(mut self, minimum: &str, mac: bool) -> Result<Vec<u8>> {
+        self.pack_images()?;
         self.pack_glyphs()?;
         ensure!(
             self.identifiers.len() == self.assets.len(),
@@ -335,19 +390,32 @@ impl Catalog {
         padded(&mut header, "@(#)PROGRAM:CoreUI  PROJECT:CoreUI-970.1", 128);
         padded(&mut header, AUTHOR, 256);
         header.extend([0; 16]);
-        words(&mut header, &[0, 2, 1, 2]);
+        words(&mut header, &[0, 2, 1, if mac { 1 } else { 2 }]);
         bom.named("CARHEADER", &header)?;
-        let attrs: Vec<_> = (0..ATTRS.len())
+        let mut attrs: Vec<_> = (0..ATTRS.len())
             .filter(|&i| {
-                !matches!(ATTRS[i], 8 | 9 | 20..=27 | 4)
-                    || self.records.iter().any(|(k, _)| k[i] != 0)
+                let used = self.records.iter().any(|(k, _)| k[i] != 0);
+                if mac {
+                    (MAC_ATTRIBUTES.contains(&ATTRS[i]) && ATTRS[i] != 9) || used
+                } else {
+                    !matches!(ATTRS[i], 3 | 4 | 8 | 9 | 11 | 20..=27) || used
+                }
             })
             .collect();
+        if mac {
+            attrs.sort_by_key(|&i| {
+                MAC_ATTRIBUTES
+                    .iter()
+                    .position(|&a| a == ATTRS[i])
+                    .unwrap_or(MAC_ATTRIBUTES.len() + i)
+            });
+        }
         bom.tree(
             "RENDITIONS",
             self.records
                 .into_iter()
-                .map(|(key, data)| {
+                .map(|(mut key, data)| {
+                    key[0] = appearance_key(key[0], mac);
                     (
                         attrs.iter().flat_map(|&i| key[i].to_le_bytes()).collect(),
                         data,
@@ -391,14 +459,27 @@ impl Catalog {
             )?;
         }
         self.appearances.insert(0);
-        let names = [
-            "UIAppearanceAny",
-            "UIAppearanceDark",
-            "UIAppearanceHighContrastAny",
-            "UIAppearanceHighContrastDark",
-            "UIAppearanceLight",
-            "UIAppearanceHighContrastLight",
-        ];
+        // Desktop catalogs use the AppKit appearance names. The numbers are
+        // catalog-local identifiers, shared by this table and rendition keys.
+        let names = if mac {
+            [
+                "NSAppearanceNameSystem",
+                "NSAppearanceNameDarkAqua",
+                "NSAppearanceNameAccessibilitySystem",
+                "NSAppearanceNameAccessibilityDarkAqua",
+                "NSAppearanceNameAqua",
+                "NSAppearanceNameAccessibilityHighContrastAqua",
+            ]
+        } else {
+            [
+                "UIAppearanceAny",
+                "UIAppearanceDark",
+                "UIAppearanceHighContrastAny",
+                "UIAppearanceHighContrastDark",
+                "UIAppearanceLight",
+                "UIAppearanceHighContrastLight",
+            ]
+        };
         bom.tree(
             "APPEARANCEKEYS",
             self.appearances
@@ -412,7 +493,7 @@ impl Catalog {
                         })
                         .as_bytes()
                         .to_vec(),
-                        id.to_le_bytes().to_vec(),
+                        appearance_key(id, mac).to_le_bytes().to_vec(),
                     )
                 })
                 .collect(),
@@ -425,7 +506,7 @@ impl Catalog {
         bom.named("KEYFORMAT", &format)?;
         let mut meta = b"META".to_vec();
         meta.resize(256, 0);
-        for s in [minimum, "ios", AUTHOR] {
+        for s in [minimum, if mac { "macosx" } else { "ios" }, AUTHOR] {
             meta.extend([0; 4]);
             padded(&mut meta, s, 252);
         }
@@ -444,6 +525,19 @@ pub struct Source<'a> {
     pub orientation: u32,
 }
 impl Source<'_> {
+    fn slices(&self, out: &mut Vec<u8>, geometry: Option<&geometry::Geometry>) {
+        let (w, h) = (self.width, self.height);
+        let full = [[0, 0, w, h]];
+        let slices = geometry.map_or(full.as_slice(), |g| g.slices.as_slice());
+        let n = slices.len() as u32;
+        words(out, &[1001, 4 + 16 * n, n]);
+        for rect in slices {
+            words(out, rect);
+        }
+        words(out, &[1003, 28, 1]);
+        words(out, &geometry.map_or([0; 4], |g| g.insets));
+        words(out, &geometry.map_or([w, h], |g| g.alignment_size));
+    }
     fn header(
         &self,
         flags: u32,
@@ -475,19 +569,11 @@ impl Source<'_> {
                 geometry.map_or(layout, |g| g.layout),
             ],
         );
-        padded(&mut out, self.file, 128);
+        padded(&mut out, self.file, 127);
+        out.push(0);
         words(&mut out, &[0, 1, 0, 0]);
         if layout == 12 {
-            let full = [[0, 0, w, h]];
-            let slices = geometry.map_or(full.as_slice(), |g| g.slices.as_slice());
-            let n = slices.len() as u32;
-            words(&mut out, &[1001, 4 + 16 * n, n]);
-            for rect in slices {
-                words(&mut out, rect);
-            }
-            words(&mut out, &[1003, 28, 1]);
-            words(&mut out, &geometry.map_or([0; 4], |g| g.insets));
-            words(&mut out, &geometry.map_or([w, h], |g| g.alignment_size));
+            self.slices(&mut out, geometry);
         }
         words(
             &mut out,
@@ -523,7 +609,6 @@ impl Source<'_> {
         bytes: &[u8],
         t: Traits,
         vector: Option<(&[u8; 4], u32)>,
-        encoder: &mut LzfseEncoder,
     ) -> Result<Vec<u8>> {
         let mut out = if let Some((format, space)) = vector {
             self.header(4 | (u32::from(t.mirror) << 6), 0, format, space, 9, None)
@@ -537,7 +622,16 @@ impl Source<'_> {
                 None,
             )
         };
-        raw_payload(&mut out, bytes, vector.map(|_| encoder))?;
+        raw_payload(
+            &mut out,
+            bytes,
+            match vector {
+                None => Storage::Raw,
+                Some(_) if !t.shared => Storage::Lzfse,
+                Some((b" FDP", _)) => Storage::Raw,
+                Some(_) => Storage::Smallest,
+            },
+        )?;
         Ok(out)
     }
     pub fn raster(
@@ -568,7 +662,7 @@ impl Source<'_> {
                 writer.set_icc_profile(moxcms::ColorProfile::new_display_p3().encode()?)?;
             }
             writer.encode_image(&image::DynamicImage::ImageRgba8(image).into_rgb8())?;
-            self.preserved(&jpeg, traits, None, encoder)?
+            self.preserved(&jpeg, traits, None)?
         } else {
             // JPEG cannot carry transparency or the cap inset records.
             // Quantize only straight RGB, preserving all alpha samples.
@@ -642,7 +736,42 @@ impl Source<'_> {
         let (w, h) = (self.width, self.height);
         let pixel_size = if &out[24..28] == b" 8AG" { 2 } else { 4 };
         let stride = (w as usize * pixel_size).next_multiple_of(32);
+        if t.shared && t.icon == 0 && !t.lossless && w.max(h) <= 65535 {
+            ensure!(
+                w > 0 && h > 0 && rgba.len() == w as usize * h as usize * 4,
+                "Invalid shared bitmap"
+            );
+            let mut pixels = Vec::with_capacity(rgba.len() / 4 * pixel_size);
+            let mut opaque = true;
+            for p in rgba.chunks_exact(4) {
+                let a = p[3];
+                opaque &= a == 255;
+                let sample = |c: u8| {
+                    if vector {
+                        c
+                    } else {
+                        ((u16::from(c) * u16::from(a) + 127) / 255) as u8
+                    }
+                };
+                if pixel_size == 4 {
+                    pixels.extend([sample(p[2]), sample(p[1])]);
+                }
+                pixels.extend([sample(p[0]), a]);
+            }
+            let start = out.len();
+            let encode = if pixel_size == 2 {
+                dmp2::encode_gray
+            } else {
+                dmp2::encode
+            };
+            out.extend(
+                encode(w as usize, h as usize, &pixels, opaque).map_err(anyhow::Error::msg)?,
+            );
+            set_length(&mut out, 180, start)?;
+            return Ok(out);
+        }
         if pixel_size == 2
+            && t.icon == 0
             && u32::from_le_bytes(out[36..40].try_into().unwrap()) == 1004
             && (3 * w + 1).next_multiple_of(16) * h <= 2 * 1024 * 1024
         {
@@ -670,7 +799,7 @@ impl Source<'_> {
         );
         let size = stride * h as usize;
         // Symbol caches also use the icon index for their point size.
-        let icon = !vector && t.icon != 0;
+        let icon = t.icon != 0 && (!vector || t.shared);
         let single = icon && size < 4096 * pixel_size;
         let parts = if single {
             1
@@ -757,7 +886,11 @@ impl Source<'_> {
                 words(&mut out, &[0, 0, count as u32, 0]);
             }
             let offset = out.len();
-            encoder.encode_bytes(bgra, &mut out)?;
+            if icon {
+                out.extend(lzfse::encode_stream(bgra));
+            } else {
+                encoder.encode_bytes(bgra, &mut out)?;
+            }
             set_length(&mut out, offset - 4, offset)?;
         }
         if opaque {
@@ -1169,15 +1302,21 @@ impl Deepmap {
         Ok(())
     }
 }
-fn raw_payload(out: &mut Vec<u8>, bytes: &[u8], encoder: Option<&mut LzfseEncoder>) -> Result<()> {
+enum Storage {
+    Raw,
+    Lzfse,
+    Smallest,
+}
+fn raw_payload(out: &mut Vec<u8>, bytes: &[u8], storage: Storage) -> Result<()> {
     let start = out.len();
     out.extend(b"DWAR");
-    words(out, &[encoder.is_some().into(), 0]);
-    if let Some(encoder) = encoder {
-        encoder.encode_bytes(bytes, out)?;
-    } else {
-        out.extend_from_slice(bytes);
-    }
+    let compressed = match storage {
+        Storage::Raw => None,
+        Storage::Lzfse => Some(lzfse::encode(bytes)),
+        Storage::Smallest => Some(lzfse::encode(bytes)).filter(|c| c.len() < bytes.len()),
+    };
+    words(out, &[compressed.is_some().into(), 0]);
+    out.extend_from_slice(compressed.as_deref().unwrap_or(bytes));
     set_length(out, start + 8, start + 12)?;
     set_length(out, 180, start)
 }
@@ -1187,7 +1326,7 @@ fn set_length(data: &mut [u8], pos: usize, start: usize) -> Result<()> {
     Ok(())
 }
 
-pub fn color(name: &str, t: Traits, color: &Value) -> Result<Vec<u8>> {
+pub fn color(name: &str, t: Traits, color: &Value, mac: bool) -> Result<Vec<u8>> {
     let mut out = Source {
         file: name,
         width: 0,
@@ -1198,16 +1337,31 @@ pub fn color(name: &str, t: Traits, color: &Value) -> Result<Vec<u8>> {
     let start = out.len();
     out.extend(b"RLOC");
     if let Some(reference) = color["reference"].as_str() {
-        words(&mut out, &[1, 0x102, 2]);
-        out.extend(
-            (if matches!(t.appearance, 1 | 3) {
-                1f64
-            } else {
-                0f64
-            })
-            .to_le_bytes(),
+        let platform = color["platform"]
+            .as_str()
+            .unwrap_or(if mac { "osx" } else { "universal" });
+        let value = metadata::system_color(reference, platform, t.appearance)?;
+        ensure!(
+            value.is_some() || !mac,
+            "Unsupported system color {reference} for {platform}"
         );
-        out.extend(1f64.to_le_bytes());
+        let (space, channels) = value.unwrap_or_else(|| {
+            (
+                2,
+                vec![
+                    if matches!(t.appearance, 1 | 3) {
+                        1.
+                    } else {
+                        0.
+                    },
+                    1.,
+                ],
+            )
+        });
+        words(&mut out, &[1, space | 0x100, channels.len().try_into()?]);
+        for v in channels {
+            out.extend(v.to_le_bytes());
+        }
         out.extend(b"RLOC");
         words(&mut out, &[1, reference.len().try_into()?]);
         out.extend(reference.as_bytes());
@@ -1232,16 +1386,24 @@ pub fn color(name: &str, t: Traits, color: &Value) -> Result<Vec<u8>> {
             let x = if v.is_null() && key == "alpha" {
                 1.0
             } else if let Some(s) = v.as_str() {
+                let s = s.trim();
                 if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-                    f64::from(u8::from_str_radix(h, 16)?) / 255.0
+                    ensure!(
+                        !h.is_empty() && h.len() <= 16,
+                        "Invalid hexadecimal color component"
+                    );
+                    u64::from_str_radix(h, 16)? as f64 / ((1u128 << (4 * h.len())) - 1) as f64
                 } else if s.contains('.') {
                     f64::from(s.parse::<f32>()?)
                 } else {
-                    f64::from(s.parse::<i32>()?) / 255.0
+                    f64::from(s.split(['e', 'E']).next().unwrap().parse::<i32>()?) / 255.0
                 }
             } else {
-                v.as_f64()
-                    .with_context(|| format!("Missing {key} component of {name}"))?
+                f64::from(
+                    v.as_f64()
+                        .with_context(|| format!("Missing {key} component of {name}"))?
+                        as f32,
+                )
             };
             ensure!(x.is_finite(), "Invalid {key} component of {name}");
             out.extend(x.to_le_bytes());
@@ -1268,13 +1430,21 @@ pub fn raw_data(file: &str, bytes: &[u8], uti: Option<&str>) -> Result<Vec<u8>> 
         "Mach-O files cannot be data assets"
     );
     let src = Source {
-        file,
+        file: "CoreStructuredImage",
         width: 0,
         height: 0,
         orientation: 1,
     };
     let mut out = src.header(0, 100, b"ATAD", 0, 1000, None);
-    if let Some(s) = uti {
+    {
+        let inferred;
+        let s = match uti {
+            Some(value) => value,
+            None => {
+                inferred = metadata::data_type(file);
+                &inferred
+            }
+        };
         ensure!(!s.is_empty() && !s.contains('\0'), "Invalid UTI");
         let n = u32::try_from(s.len() + 1)?;
         out.truncate(200);

@@ -132,6 +132,180 @@ fn apple_reads_icon_fields_and_matches_actool_bitmap_variants() {
 }
 
 #[test]
+fn desktop_catalog_and_icon_round_trip_with_apple_tools() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let catalog = root.join("Desktop.xcassets");
+    let images = catalog.join("Badge.imageset");
+    let appiconset = catalog.join("AppIcon.appiconset");
+    let icons = root.join("AppIcon.iconset");
+    fs::create_dir_all(&images).unwrap();
+    fs::create_dir(&appiconset).unwrap();
+    fs::create_dir(&icons).unwrap();
+    let info = json!({"author":"xcode","version":1});
+    fs::write(
+        catalog.join("Contents.json"),
+        json!({"info":info}).to_string(),
+    )
+    .unwrap();
+    let mut entries = vec![];
+    for scale in [1, 2] {
+        let filename = format!("badge@{scale}x.png");
+        image::RgbImage::from_pixel(16 * scale, 16 * scale, image::Rgb([25, 50, 75]))
+            .save(images.join(&filename))
+            .unwrap();
+        entries.push(json!({"idiom":"universal","filename":filename,"scale":format!("{scale}x")}));
+    }
+    fs::write(
+        images.join("Contents.json"),
+        json!({"info":info,"images":entries}).to_string(),
+    )
+    .unwrap();
+    let mut names = vec![];
+    let mut icon_entries = vec![];
+    for size in [16, 32, 128, 256, 512] {
+        for scale in [1, 2] {
+            let suffix = if scale == 2 { "@2x" } else { "" };
+            let filename = format!("icon_{size}x{size}{suffix}.png");
+            image::RgbaImage::from_pixel(
+                size * scale,
+                size * scale,
+                image::Rgba([25, 50, 75, 255]),
+            )
+            .save(icons.join(&filename))
+            .unwrap();
+            fs::copy(icons.join(&filename), appiconset.join(&filename)).unwrap();
+            icon_entries.push(json!({"idiom":"mac","size":format!("{size}x{size}"),"scale":format!("{scale}x"),"filename":filename}));
+            names.push(filename);
+        }
+    }
+    fs::write(
+        appiconset.join("Contents.json"),
+        json!({"info":info,"images":icon_entries}).to_string(),
+    )
+    .unwrap();
+    let report = Command::new(env!("CARGO_BIN_EXE_xactool"))
+        .current_dir(root)
+        .args([
+            "--platform",
+            "macosx",
+            "--minimum-deployment-target",
+            "14.0",
+            "--target-device",
+            "mac",
+            "--compile",
+            "ours",
+            "--app-icon",
+            "AppIcon",
+            "Desktop.xcassets",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        report.status.success(),
+        "{}",
+        String::from_utf8_lossy(&report.stdout)
+    );
+    fs::create_dir(root.join("apple")).unwrap();
+    xcrun(
+        root,
+        &[
+            "actool",
+            "--platform",
+            "macosx",
+            "--minimum-deployment-target",
+            "14.0",
+            "--target-device",
+            "mac",
+            "--compile",
+            "apple",
+            "--app-icon",
+            "AppIcon",
+            "--output-partial-info-plist",
+            "apple/partial.plist",
+            "Desktop.xcassets",
+        ],
+    );
+    let ours = inspect(root, "ours/Assets.car");
+    let apple = inspect(root, "apple/Assets.car");
+    for field in ["Platform", "PlatformVersion", "StorageVersion"] {
+        assert_eq!(ours[0][field], apple[0][field], "{field}");
+    }
+    for (index, size) in [16, 32, 128, 256, 512].into_iter().enumerate() {
+        for scale in [1, 2] {
+            let matches = |v: &&Value| {
+                v["Name"] == "AppIcon"
+                    && v["AssetType"] == "Icon Image"
+                    && v["Icon Index"] == index + 1
+                    && v["Scale"] == scale
+            };
+            let actual = ours.iter().find(matches).unwrap();
+            let expected = apple.iter().find(matches).unwrap();
+            assert_eq!(actual["PixelWidth"], size * scale);
+            for field in [
+                "PixelWidth",
+                "PixelHeight",
+                "BitsPerComponent",
+                "ColorModel",
+            ] {
+                assert_eq!(actual[field], expected[field], "{field}");
+            }
+        }
+    }
+    for scale in [1, 2] {
+        let matches = |v: &&Value| v["Name"] == "Badge" && v["Scale"] == scale;
+        let actual = ours.iter().find(matches).unwrap();
+        let expected = apple.iter().find(matches).unwrap();
+        for field in [
+            "Name",
+            "AssetType",
+            "PixelWidth",
+            "PixelHeight",
+            "BitsPerComponent",
+            "ColorModel",
+        ] {
+            assert_eq!(actual[field], expected[field], "{field}");
+        }
+    }
+    let iconutil = |args: &[&str]| {
+        let result = Command::new("iconutil")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    iconutil(&["-c", "icns", "AppIcon.iconset", "-o", "apple/AppIcon.icns"]);
+    iconutil(&[
+        "-c",
+        "iconset",
+        "apple/AppIcon.icns",
+        "-o",
+        "apple/Decoded.iconset",
+    ]);
+    iconutil(&[
+        "-c",
+        "iconset",
+        "ours/AppIcon.icns",
+        "-o",
+        "ours/Decoded.iconset",
+    ]);
+    for filename in names {
+        let expected = image::open(root.join("apple/Decoded.iconset").join(&filename))
+            .unwrap()
+            .to_rgba8();
+        let actual = image::open(root.join("ours/Decoded.iconset").join(&filename))
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
 fn apple_compression_decodes_rust_frames() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

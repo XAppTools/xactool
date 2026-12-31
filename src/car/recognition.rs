@@ -127,7 +127,7 @@ fn object(path: &Path) -> Result<Vec<u8>> {
     set_length(&mut out, 168, 184)?;
     let mut payload = version.to_le_bytes().to_vec();
     payload.extend(bytes);
-    raw_payload(&mut out, &payload, None)?;
+    raw_payload(&mut out, &payload, super::Storage::Raw)?;
     Ok(out)
 }
 
@@ -253,7 +253,7 @@ impl Catalog {
         if let Some(image) = pixels {
             src.encode_bitmap(out, &image, *traits, false, &mut self.encoder)
         } else {
-            raw_payload(&mut out, &data, None)?;
+            raw_payload(&mut out, &data, super::Storage::Raw)?;
             Ok(out)
         }
     }

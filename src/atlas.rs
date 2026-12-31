@@ -4,7 +4,7 @@ use crate::{
     assets::{self, Asset},
     car::{Catalog, Intent, Traits},
 };
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use image::{ImageEncoder, RgbaImage, codecs::png::PngEncoder};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path};
@@ -15,8 +15,8 @@ pub(crate) struct Page {
     pub sprites: Vec<Sprite>,
     row_x: u32,
     row_y: u32,
-    width: u32,
-    height: u32,
+    pub width: u32,
+    pub height: u32,
 }
 pub(crate) struct Sprite {
     pub name: String,
@@ -80,6 +80,8 @@ pub fn compile(
     dir: &Path,
     outputs: &mut Outputs,
     mut car: Option<&mut Catalog>,
+    tree: bool,
+    mac: bool,
 ) -> Result<()> {
     let native = car.is_some();
     let valid_name = |s: &str| {
@@ -89,7 +91,7 @@ pub fn compile(
     };
     ensure!(valid_name(name), "Invalid sprite atlas name");
     let dir = dir.join(format!("{name}.atlasc"));
-    if dir.try_exists()? {
+    if !native && dir.try_exists()? {
         ensure!(
             dir.symlink_metadata()?.is_dir(),
             "Invalid atlas destination"
@@ -115,21 +117,29 @@ pub fn compile(
             };
             let t = entry.traits()?;
             ensure!(
-                t.appearance == 0 && t.gamut == 0,
+                native || t.appearance == 0 && t.gamut == 0,
                 "Unsupported sprite appearance or gamut for {file}"
             );
             let scale = t.scale.max(1);
             let group = groups
-                .entry((scale, t.device))
-                .or_insert_with(BTreeMap::new);
-            ensure!(
-                group
-                    .insert(
-                        (t.direction, &sprite.name),
-                        (&sprite.path, file, sprite.intent_for(entry), mirror)
-                    )
-                    .is_none(),
-                "Duplicate sprite slot {file}"
+                .entry((scale, if mac { 0 } else { t.device }, t.appearance, t.gamut))
+                .or_insert_with(BTreeMap::<_, (u16, _, _, _, _)>::new);
+            let key = (t.direction, &sprite.name);
+            if let Some((device, ..)) = group.get(&key) {
+                ensure!(mac && *device != t.device, "Duplicate sprite slot {file}");
+                if *device > t.device {
+                    continue;
+                }
+            }
+            group.insert(
+                key,
+                (
+                    t.device,
+                    &sprite.path,
+                    file,
+                    sprite.intent_for(entry),
+                    mirror,
+                ),
             );
         }
     }
@@ -141,7 +151,15 @@ pub fn compile(
             .collect();
         catalog.sprite_names(name, names)?;
     }
-    for ((scale, device), entries) in groups {
+    for ((scale, device, appearance, gamut), entries) in groups {
+        let traits = Traits {
+            shared: tree,
+            scale,
+            device,
+            appearance,
+            gamut,
+            ..Default::default()
+        };
         let suffix = if scale == 1 {
             String::new()
         } else {
@@ -156,33 +174,37 @@ pub fn compile(
         let path = |n: usize| format!("{name}.{n}{suffix}{idiom}.png");
         let mut page = Page::default();
         let mut n = 1;
+        let mut packed = Vec::new();
         let mut publish = |page: Page, n: usize| -> Result<()> {
             if let Some(catalog) = car.as_deref_mut() {
                 catalog.sprite_page(
                     name,
                     page,
                     Traits {
-                        scale,
-                        device,
                         page: (n - 1).try_into()?,
-                        ..Default::default()
+                        ..traits
                     },
+                    mac,
                 )?;
             } else {
                 images.push(page.write(path(n), &dir, outputs)?);
             }
             Ok(())
         };
-        for ((direction, sprite), (folder, file, intent, mirror)) in entries {
+        for ((direction, sprite), (_, folder, file, intent, mirror)) in entries {
             let data = assets::read(folder, file)?;
-            let reader =
-                image::ImageReader::new(std::io::Cursor::new(&data)).with_guessed_format()?;
-            let (w, h) = reader.into_dimensions()?;
+            let ext = match image::guess_format(&data)? {
+                image::ImageFormat::Png => "png",
+                image::ImageFormat::Jpeg => "jpeg",
+                image::ImageFormat::Tiff => "tiff",
+                _ => bail!("Invalid sprite image {file}"),
+            };
+            let (mut image, _) = assets::decode_raster(&data, ext, gamut)?;
+            let (w, h) = image.dimensions();
             ensure!(
                 w > 0 && h > 0 && w <= LIMIT - 2 && h <= LIMIT - 2,
                 "Invalid sprite dimensions for {file}"
             );
-            let mut image = image::load_from_memory(&data)?.into_rgba8();
             let mut trim = None;
             if native {
                 let (mut x, mut y, mut right, mut bottom) = (w, h, 0, 0);
@@ -202,6 +224,20 @@ pub fn compile(
                     image =
                         image::imageops::crop_imm(&image, x, y, right - x, bottom - y).to_image();
                 }
+            }
+            if tree {
+                packed.push(Sprite {
+                    name: sprite.clone(),
+                    file: file.into(),
+                    direction,
+                    mirror,
+                    trim,
+                    img: image,
+                    x: 0,
+                    y: 0,
+                    intent,
+                });
+                continue;
             }
             let (sw, sh) = (image.width() + 2, image.height() + 2);
             // Start the next shelf inside the existing width. A wider sprite
@@ -235,7 +271,13 @@ pub fn compile(
             });
             page.row_x += sw;
         }
-        publish(page, n)?;
+        if tree {
+            car.as_deref_mut()
+                .context("Missing sprite catalog")?
+                .sprite_tree(name, packed, traits, mac)?;
+        } else {
+            publish(page, n)?;
+        }
     }
     if !images.is_empty() {
         let plist = crate::xml(&json!({"version":1,"format":"APPL","images":images}))?;

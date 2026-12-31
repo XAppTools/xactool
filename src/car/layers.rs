@@ -9,6 +9,8 @@ const STACK: u16 = 245;
 const GRADIENT: u16 = 247;
 #[derive(Default)]
 pub struct Link {
+    appearance: u16,
+    gamut: u16,
     scale: u16,
     device: u16,
     direction: u16,
@@ -64,6 +66,8 @@ impl Catalog {
             _ => 0,
         };
         Ok(Link {
+            appearance: 0,
+            gamut: 0,
             scale: 0,
             device: 0,
             direction: 0,
@@ -125,7 +129,7 @@ impl Catalog {
             orientation: 1,
         };
         let data = if let Some((svg, space)) = svg {
-            src.preserved(svg, t, Some((b" GVS", space)), &mut self.encoder)?
+            src.preserved(svg, t, Some((b" GVS", space)))?
         } else {
             src.bitmap(
                 &pixels.take_demultiplied(),
@@ -162,7 +166,12 @@ impl Catalog {
             };
             let color =
                 json!({"color-space":"srgb","components":{"red":r,"green":g,"blue":b,"alpha":a}});
-            self.add(&color_name, t, COLOR, super::color(&color_name, t, &color)?);
+            self.add(
+                &color_name,
+                t,
+                COLOR,
+                super::color(&color_name, t, &color, false)?,
+            );
             if solid {
                 return self.link(name, &Value::Null);
             }
@@ -212,7 +221,7 @@ impl Catalog {
         }
         .header(0, 100, b"ATAD", 0, if stack { 1019 } else { 1020 }, None);
         let tail = data.split_off(184);
-        write_links(&mut data, children)?;
+        write_links(&mut data, children, true)?;
         data.extend(&tail[..16]);
         if stack {
             words(&mut data, &[1005, 28, 20, 0]);
@@ -220,7 +229,7 @@ impl Catalog {
         }
         data.extend(&tail[16..]);
         set_length(&mut data, 168, 184)?;
-        raw_payload(&mut data, &[], None)?;
+        raw_payload(&mut data, &[], super::Storage::Raw)?;
         self.add(
             name,
             Traits {
@@ -234,8 +243,9 @@ impl Catalog {
         self.link(name, group.unwrap_or(&Value::Null))
     }
 }
-pub(super) fn write_links(data: &mut Vec<u8>, children: &[Link]) -> Result<()> {
-    for tag in [1012, 1020, 1021, 1022] {
+pub(super) fn write_links(data: &mut Vec<u8>, children: &[Link], depth: bool) -> Result<()> {
+    let tags = [1012, 1020, 1021, 1022];
+    for &tag in &tags[..if depth { 4 } else { 3 }] {
         let start = data.len();
         words(data, &[tag, 0, children.len().try_into()?, 0]);
         for l in children {
@@ -254,7 +264,9 @@ pub(super) fn write_links(data: &mut Vec<u8>, children: &[Link]) -> Result<()> {
                             l.opacity.to_bits(),
                             16 + 4 * u32::from(l.scale != 0)
                                 + 4 * u32::from(l.device != 0)
-                                + 4 * u32::from(l.direction != 0),
+                                + 4 * u32::from(l.direction != 0)
+                                + 4 * u32::from(l.appearance != 0)
+                                + 4 * u32::from(l.gamut != 0),
                         ],
                     );
                     for (attr, value) in [
@@ -264,6 +276,8 @@ pub(super) fn write_links(data: &mut Vec<u8>, children: &[Link]) -> Result<()> {
                         (12, l.scale),
                         (15, l.device),
                         (17, l.id),
+                        (24, l.gamut),
+                        (7, l.appearance),
                     ] {
                         if value != 0 {
                             data.extend(attr.to_le_bytes());
@@ -297,8 +311,8 @@ pub(super) fn write_links(data: &mut Vec<u8>, children: &[Link]) -> Result<()> {
 pub(super) fn sprite_links(
     data: &mut Vec<u8>,
     ids: &mut [(u16, u16)],
-    scale: u16,
-    device: u16,
+    t: Traits,
+    mac: bool,
 ) -> Result<()> {
     ids.sort_unstable();
     let children = ids
@@ -308,10 +322,12 @@ pub(super) fn sprite_links(
             id,
             part: IMAGE,
             opacity: 1.,
-            scale,
-            device,
+            scale: t.scale,
+            device: t.device,
+            appearance: t.appearance,
+            gamut: t.gamut,
             ..Default::default()
         })
         .collect::<Vec<_>>();
-    write_links(data, &children)
+    write_links(data, &children, !mac)
 }

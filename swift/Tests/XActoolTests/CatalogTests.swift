@@ -30,4 +30,12 @@ private struct Rasterizer: SVGRasterizer {
     #expect(!report.isEmpty)
     let disk = try Data(contentsOf: root.appendingPathComponent("out/Assets.car"))
     #expect(result.carData == disk)
+
+    let desktop = XCAssetCompiler(deploymentTarget: "14.0", svgRasterizer: Rasterizer(), targetDevices: [.mac])
+    let desktopResult = try await desktop.compile(catalog: catalog)
+    #expect(desktopResult.carData.range(of: Data("macosx".utf8)) != nil)
+    let desktopTool = ACTool(arguments: ["--platform", "macosx", "--minimum-deployment-target", "14.0", "--compile", "desktop", "A.xcassets"])
+    _ = try await desktopTool.run(workingDirectory: root)
+    let desktopDisk = try Data(contentsOf: root.appendingPathComponent("desktop/Assets.car"))
+    #expect(desktopResult.carData == desktopDisk)
 }

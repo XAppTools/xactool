@@ -39,6 +39,30 @@ impl Level {
         let colors = interpretation != 0;
         if float {
             let (mut pixels, orientation) = match image::guess_format(raw).ok() {
+                _ if raw.get(4..8) == Some(b"ftyp") => {
+                    let options = assets::texture_options(raw)?;
+                    let image = if colors {
+                        heifer::decode_srgb_with_options(raw, &options)?
+                    } else {
+                        heifer::decode_with_options(raw, &options)?
+                    };
+                    assets::dimensions(image.width, image.height)?;
+                    ensure!(
+                        (1..=16).contains(&image.bit_depth),
+                        "Invalid HEIF bit depth"
+                    );
+                    let max = ((1u32 << image.bit_depth) - 1) as f32;
+                    let samples = image.data.into_iter().map(|v| f32::from(v) / max).collect();
+                    (
+                        image::Rgba32FImage::from_raw(image.width, image.height, samples)
+                            .context("Invalid HEIF mipmap")?,
+                        1,
+                    )
+                }
+                Some(image::ImageFormat::Png) if raw.get(12..16) == Some(b"CgBI") => (
+                    image::DynamicImage::ImageRgba8(crate::cgbi::decode(raw)?).into_rgba32f(),
+                    1,
+                ),
                 Some(image::ImageFormat::Png) => assets::float_raster(
                     image::codecs::png::PngDecoder::new(Cursor::new(raw))?,
                     colors,
@@ -96,6 +120,7 @@ impl Catalog {
         variants: &[(Traits, Vec<PathBuf>, Option<&str>)],
         properties: &Value,
         profile: Option<crate::device::Profile>,
+        mac: bool,
     ) -> Result<()> {
         ensure!(
             !self.assets.contains_key(name),
@@ -114,7 +139,8 @@ impl Catalog {
             Some(other) => bail!("Unsupported texture interpretation {other}"),
         };
         let flip = match properties.get("origin").and_then(Value::as_str) {
-            None | Some("bottom-left") => false,
+            None => mac,
+            Some("bottom-left") => false,
             Some("top-left") => true,
             Some(other) => bail!("Unsupported texture origin {other}"),
         };
@@ -164,7 +190,9 @@ impl Catalog {
                 .map_or(first.max(2), |(next, ..)| {
                     first.max(2).min(next.graphics - 1)
                 });
-            let tracks = if let Some(gpu) = selected {
+            let tracks = if mac {
+                0..=0
+            } else if let Some(gpu) = selected {
                 let key = first.max(gpu.min(2));
                 key..=key
             } else {
@@ -306,8 +334,13 @@ impl Catalog {
                         );
                     }
                 }
+                let file = if mac {
+                    levels[0].range(..=index).next_back().unwrap().1
+                } else {
+                    levels[0].get(&index).unwrap_or(&levels[0][&0])
+                };
                 let source = Source {
-                    file: levels[0].get(&index).unwrap_or(&levels[0][&0]),
+                    file,
                     width,
                     height,
                     orientation: 1,
