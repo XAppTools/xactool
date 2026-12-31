@@ -92,10 +92,11 @@ fn composer_master(asset: &Asset, car: &mut Catalog) -> Result<Representation> {
                 .is_some_and(|platforms| platforms.iter().any(|p| p == "macOS")),
         "Icon Composer package does not declare macOS or shared square artwork"
     );
-    let raster = composer::render(&asset.path, &spec, "light", &asset.name, 0, car)?;
+    let artwork = composer::render(&asset.path, &spec, "light", &asset.name, 0, car, true)?;
+    let raster = desktop_preview(&artwork);
     for (mode, appearance) in [("dark", 1), ("tinted", crate::car::TINTED)] {
         if composer::specialized(&spec, mode) {
-            composer::render(&asset.path, &spec, mode, &asset.name, appearance, car)?;
+            composer::render(&asset.path, &spec, mode, &asset.name, appearance, car, true)?;
         }
     }
     Ok(Representation {
@@ -103,6 +104,43 @@ fn composer_master(asset: &Asset, car: &mut Catalog) -> Result<Representation> {
         png: png(&raster)?,
         raster,
     })
+}
+
+fn desktop_preview(artwork: &RgbaImage) -> RgbaImage {
+    // The Apple desktop fallback preview places the icon body inside an
+    // approximately 824-point rounded square on a transparent 1024 canvas.
+    // These dimensions follow the captured icon silhouette. Leave the
+    // original full-size artwork in the layered CAR records.
+    const SIZE: u32 = 1024;
+    const BODY: u32 = 824;
+    const INSET: u32 = (SIZE - BODY) / 2;
+    const RADIUS: f32 = 184.;
+    let artwork = resize(&premultiply(artwork), BODY as usize);
+    let mut mask = image::GrayImage::new(SIZE, SIZE);
+    for y in 0..BODY {
+        for x in 0..BODY {
+            let edge = |p: u32| p.min(BODY - 1 - p) as f32 + 0.5;
+            let dx = (RADIUS - edge(x)).max(0.);
+            let dy = (RADIUS - edge(y)).max(0.);
+            let coverage = (RADIUS + 0.5 - dx.hypot(dy)).clamp(0., 1.);
+            mask[(x + INSET, y + INSET)] = image::Luma([(coverage * 255.).round() as u8]);
+        }
+    }
+    // Approximate the softly offset shadow observed in the reference preview.
+    let shadow = image::imageops::fast_blur(&mask, 12.);
+    let mut preview = RgbaImage::from_fn(SIZE, SIZE, |x, y| {
+        let alpha = if y >= 8 { shadow[(x, y - 8)][0] } else { 0 };
+        image::Rgba([0, 0, 0, (f32::from(alpha) * 0.18).round() as u8])
+    });
+    for (x, y, pixel) in artwork.enumerate_pixels() {
+        let mut foreground = *pixel;
+        let position = (x + INSET, y + INSET);
+        foreground[3] =
+            ((u16::from(foreground[3]) * u16::from(mask[position][0]) + 127) / 255) as u8;
+        use image::Pixel;
+        preview[position].blend(&foreground);
+    }
+    preview
 }
 
 pub fn compile(
@@ -302,7 +340,11 @@ pub fn compile(
         "Duplicate desktop icon file {filename}"
     );
     if primary {
-        info["CFBundleIconFile"] = json!(filename);
+        info["CFBundleIconFile"] = json!(if catalog_icon {
+            name.as_str()
+        } else {
+            filename.as_str()
+        });
     }
     Ok(())
 }
