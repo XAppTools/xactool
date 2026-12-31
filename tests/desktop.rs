@@ -30,6 +30,39 @@ fn catalog(root: &Path, name: &str, data: serde_json::Value) -> std::path::PathB
     path
 }
 
+fn icon_pixels(kind: &[u8], data: &[u8], size: u32) -> image::RgbaImage {
+    if kind != b"ic04" && kind != b"ic05" {
+        return image::load_from_memory_with_format(data, image::ImageFormat::Png)
+            .unwrap()
+            .to_rgba8();
+    }
+    assert_eq!(&data[..4], b"ARGB");
+    let mut image = image::RgbaImage::new(size, size);
+    let mut offset = 4;
+    let pixels = (size * size) as usize;
+    for channel in [3, 0, 1, 2] {
+        let mut values = Vec::new();
+        while values.len() < pixels {
+            let control = data[offset] as usize;
+            offset += 1;
+            if control >= 128 {
+                values.resize(values.len() + control - 125, data[offset]);
+                offset += 1;
+            } else {
+                let count = control + 1;
+                values.extend_from_slice(&data[offset..offset + count]);
+                offset += count;
+            }
+        }
+        assert_eq!(values.len(), pixels);
+        for (pixel, value) in image.pixels_mut().zip(values) {
+            pixel[channel] = value;
+        }
+    }
+    assert_eq!(offset, data.len());
+    image
+}
+
 #[test]
 fn desktop_iconset_and_appiconset_preserve_all_icon_representations() {
     let temporary = tempfile::tempdir().unwrap();
@@ -37,9 +70,9 @@ fn desktop_iconset_and_appiconset_preserve_all_icon_representations() {
     let iconset = root.join("Icon.iconset");
     fs::create_dir(&iconset).unwrap();
     let slots = [
-        (16, 1, b"icp4"),
+        (16, 1, b"ic04"),
         (16, 2, b"ic11"),
-        (32, 1, b"icp5"),
+        (32, 1, b"ic05"),
         (32, 2, b"ic12"),
         (128, 1, b"ic07"),
         (128, 2, b"ic13"),
@@ -49,16 +82,21 @@ fn desktop_iconset_and_appiconset_preserve_all_icon_representations() {
         (512, 2, b"ic10"),
     ];
     let mut entries = Vec::new();
+    let mut expected = Vec::new();
     for (index, (size, scale, _)) in slots.iter().enumerate() {
         let suffix = if *scale == 2 { "@2x" } else { "" };
         let filename = format!("icon_{size}x{size}{suffix}.png");
-        image::RgbaImage::from_pixel(
-            size * scale,
-            size * scale,
-            image::Rgba([index as u8, 2, 3, 127]),
-        )
-        .save(iconset.join(&filename))
-        .unwrap();
+        let raster = image::RgbaImage::from_fn(size * scale, size * scale, |x, y| {
+            let i = y * size * scale + x;
+            // Exercise full literal packets, short runs and runs longer than 130 bytes.
+            if *scale == 1 && *size <= 32 && i < 151 {
+                image::Rgba([(i % 251) as u8, (i % 2) as u8 + 2, 3, (i % 97) as u8 + 127])
+            } else {
+                image::Rgba([index as u8, 2, 3, 127])
+            }
+        });
+        raster.save(iconset.join(&filename)).unwrap();
+        expected.push(raster);
         entries.push(json!({"filename": filename, "size": format!("{size}x{size}"), "scale": format!("{scale}x"), "idiom":"mac"}));
     }
     let appiconset = catalog(root, "AppIcon.appiconset", json!({"images": entries}));
@@ -94,14 +132,9 @@ fn desktop_iconset_and_appiconset_preserve_all_icon_representations() {
     for (index, &(size, scale, kind)) in slots.iter().enumerate() {
         assert_eq!(&bytes[offset..offset + 4], kind);
         let length = be(&bytes, offset + 4);
-        let raster = image::load_from_memory_with_format(
-            &bytes[offset + 8..offset + length],
-            image::ImageFormat::Png,
-        )
-        .unwrap()
-        .to_rgba8();
+        let raster = icon_pixels(kind, &bytes[offset + 8..offset + length], size * scale);
         assert_eq!(raster.dimensions(), (size * scale, size * scale));
-        assert!(raster.pixels().all(|p| p.0 == [index as u8, 2, 3, 127]));
+        assert_eq!(raster, expected[index]);
         offset += length;
     }
     assert_eq!(offset, bytes.len());
@@ -162,12 +195,11 @@ fn desktop_png_master_generates_missing_standard_slots() {
     let mut offset = 8;
     for size in [16, 32, 32, 64, 128, 256, 256, 512, 512, 1024] {
         let length = be(&bytes, offset + 4);
-        let image = image::load_from_memory_with_format(
+        let image = icon_pixels(
+            &bytes[offset..offset + 4],
             &bytes[offset + 8..offset + length],
-            image::ImageFormat::Png,
-        )
-        .unwrap()
-        .to_rgba8();
+            size,
+        );
         assert_eq!(image.dimensions(), (size, size));
         assert!(image.pixels().all(|pixel| pixel.0 == [60, 80, 40, 255]));
         offset += length;

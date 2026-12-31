@@ -16,9 +16,9 @@ use std::{
 };
 
 const SLOTS: [(u32, u16, &[u8; 4]); 10] = [
-    (16, 1, b"icp4"),
+    (16, 1, b"ic04"),
     (16, 2, b"ic11"),
-    (32, 1, b"icp5"),
+    (32, 1, b"ic05"),
     (32, 2, b"ic12"),
     (128, 1, b"ic07"),
     (128, 2, b"ic13"),
@@ -43,6 +43,43 @@ fn png(raster: &RgbaImage) -> Result<Vec<u8>> {
         image::ExtendedColorType::Rgba8,
     )?;
     Ok(bytes)
+}
+
+fn argb(raster: &RgbaImage) -> Vec<u8> {
+    // macOS reads the small 1x ICNS slots as four straight-alpha RLE
+    // planes. PNG payloads in icp4/icp5 can be interpreted as raw pixels.
+    let mut out = b"ARGB".to_vec();
+    for channel in [3, 0, 1, 2] {
+        let plane = raster
+            .pixels()
+            .map(|pixel| pixel[channel])
+            .collect::<Vec<_>>();
+        let mut i = 0;
+        while i < plane.len() {
+            let run = plane[i..]
+                .iter()
+                .take(130)
+                .take_while(|&&value| value == plane[i])
+                .count();
+            if run >= 3 {
+                out.extend([(run + 125) as u8, plane[i]]);
+                i += run;
+            } else {
+                let limit = (i + 128).min(plane.len());
+                let end = (i + 1..limit)
+                    .find(|&p| {
+                        plane
+                            .get(p..p + 3)
+                            .is_some_and(|s| s[0] == s[1] && s[1] == s[2])
+                    })
+                    .unwrap_or(limit);
+                out.push((end - i - 1) as u8);
+                out.extend_from_slice(&plane[i..end]);
+                i = end;
+            }
+        }
+    }
+    out
 }
 
 fn composer_master(asset: &Asset, car: &mut Catalog) -> Result<Representation> {
@@ -129,8 +166,7 @@ pub fn compile(
         );
         let size = points * u32::from(scale);
         let raw = assets::read(&asset.path, file)?;
-        // Validate the actual PNG, not just its declared dimensions. Keep its
-        // encoded bytes so embedded ICC profiles and alpha remain intact.
+        // Validate the actual PNG and keep its bytes for PNG-capable ICNS slots.
         ensure!(
             image::guess_format(&raw)? == ImageFormat::Png,
             "{file} must be a PNG"
@@ -248,9 +284,14 @@ pub fn compile(
     let mut data = b"icns\0\0\0\0".to_vec();
     for (points, scale, kind) in SLOTS {
         if let Some((_, image)) = images.remove(&(points, scale)) {
+            let payload = if matches!(kind, b"ic04" | b"ic05") {
+                argb(&image.raster)
+            } else {
+                image.png
+            };
             data.extend_from_slice(kind);
-            data.extend(u32::try_from(image.png.len() + 8)?.to_be_bytes());
-            data.extend(image.png);
+            data.extend(u32::try_from(payload.len() + 8)?.to_be_bytes());
+            data.extend(payload);
         }
     }
     let length = u32::try_from(data.len())?;
